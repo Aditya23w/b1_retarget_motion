@@ -10,6 +10,26 @@ log/
 *.pyc
 *.pyo
 *.pyd
+*.egg-info/
+*.egg
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Virtual Environments ---
+.venv/
+venv/
+env/
+
+# --- Environment / Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Pipeline Outputs ---
+# Generated retargeting artifacts (motions, shapes, previews).
+out/
 
 # --- IDE & System Files ---
 .vscode/

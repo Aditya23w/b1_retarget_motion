@@ -1,0 +1,9 @@
+# Python runtime dependencies for tahiti_b1_retarget
+# Install with: pip install -r requirements.txt
+
+numpy
+torch
+pyyaml
+tqdm
+smplx
+mujoco

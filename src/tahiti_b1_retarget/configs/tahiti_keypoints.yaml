@@ -1,0 +1,108 @@
+# SMPL-H <-> Tahiti B1 keypoint correspondences for retargeting.
+#
+# SMPL joint order (indices):
+#   0 Pelvis      6 Spine2     12 Neck       18 L_Elbow
+#   1 L_Hip       7 L_Ankle    13 L_Collar   19 R_Elbow
+#   2 R_Hip       8 R_Ankle    14 R_Collar   20 L_Wrist
+#   3 Spine1      9 Spine3     15 Head       21 R_Wrist
+#   4 L_Knee     10 L_Foot     16 L_Shoulder 22 L_Hand
+#   5 R_Knee     11 R_Foot     17 R_Shoulder 23 R_Hand
+
+robot: tahiti_b1
+smpl_model: smpl          # 'smpl' (24 jt), 'smplh' (52), or 'smplx' (55)
+num_betas: 10             # vanilla SMPL stores 10; AMASS ships 16 which we truncate
+
+# AMASS2 stageii files already output SMPL joints in a Z-up world frame
+# (empirically: trans z ~ 0.9m for standing). We keep that world frame as
+# the retargeting target -- the robot's world root quaternion will carry
+# the Tahiti-vs-AMASS body-frame yaw offset automatically, so no extra
+# rotation is applied. Shape fit still uses (pi/2, 0, 0) internally to
+# match AMASS's Y-up -> Z-up convention (see fit_shape.py).
+global_rot_rpy: [0.0, 0.0, 0.0]
+
+# Body-frame offset: Tahiti body axes vs SMPL body axes.
+# Tahiti body:  +X forward, +Y left, +Z up.
+# SMPL  body:  +X left,    +Y up,   +Z forward.
+# Mapping Tahiti -> SMPL:  X_t -> Z_s, Y_t -> X_s, Z_t -> Y_s.
+# As quaternion (wxyz): 120deg rotation about axis -(1,1,1)/sqrt(3).
+body_frame_offset_quat: [0.5, -0.5, -0.5, -0.5]
+
+# Primary keypoint pairs: each entry is [smpl_joint_name, tahiti_link_name, weight].
+# Weights are relative; translation losses are summed weighted.
+joint_matches:
+  - [Pelvis,     pelvis,                    1.0]
+  - [L_Hip,      left_hip_pitch_link,       1.0]
+  - [R_Hip,      right_hip_pitch_link,      1.0]
+  - [L_Knee,     left_knee_link,            1.0]
+  - [R_Knee,     right_knee_link,           1.0]
+  - [L_Ankle,    left_ankle_pitch_link,     1.0]
+  - [R_Ankle,    right_ankle_pitch_link,    1.0]
+  - [Spine1,     waist_yaw_link,            0.5]
+  - [Spine3,     torso_link,                0.8]
+  - [Neck,       neck_yaw_link,             0.5]
+  - [L_Shoulder, left_shoulder_pitch_link,  1.0]
+  - [R_Shoulder, right_shoulder_pitch_link, 1.0]
+  - [L_Elbow,    left_elbow_link,           1.0]
+  - [R_Elbow,    right_elbow_link,          1.0]
+  - [L_Wrist,    left_wrist_yaw_link,       1.0]
+  - [R_Wrist,    right_wrist_yaw_link,      1.0]
+
+# Virtual keypoints extended off an existing link by a fixed offset in the
+# link's local frame. Used to approximate SMPL joints for which Tahiti has
+# no direct link (toes, head, hands).
+extend_config:
+  - name: head
+    parent_link: neck_pitch_link
+    local_offset: [0.0, 0.0, 0.12]   # ~12 cm up from neck pitch
+    smpl_match: Head
+    weight: 0.5
+  - name: left_toe
+    parent_link: left_ankle_pitch_link
+    local_offset: [0.12, 0.0, -0.04]  # forward along foot, slightly down
+    smpl_match: L_Foot
+    weight: 0.5
+  - name: right_toe
+    parent_link: right_ankle_pitch_link
+    local_offset: [0.12, 0.0, -0.04]
+    smpl_match: R_Foot
+    weight: 0.5
+  - name: left_hand
+    parent_link: left_wrist_yaw_link
+    local_offset: [0.08, 0.0, 0.0]
+    smpl_match: L_Hand
+    weight: 0.3
+  - name: right_hand
+    parent_link: right_wrist_yaw_link
+    local_offset: [0.08, 0.0, 0.0]
+    smpl_match: R_Hand
+    weight: 0.3
+
+# Axis-angle rotation offsets applied to SMPL's rest pose before FK so that
+# SMPL's A/T-pose aligns with Tahiti's URDF zero pose. Values are empirical
+# starting points -- tune with viz_mujoco.py after a first dry run.
+#
+# Tahiti hip_pitch and shoulder_pitch axes are tilted 15 deg
+# (axis = [0, 0.966, 0.259]) which matters only for FK jacobian, not here.
+smpl_pose_modifier:
+  L_Shoulder: [0.0, 0.0,  1.5707963]   # arm-down -> arm-out alignment
+  R_Shoulder: [0.0, 0.0, -1.5707963]
+  L_Elbow:    [0.0, 0.0,  0.0]
+  R_Elbow:    [0.0, 0.0,  0.0]
+  L_Hip:      [0.0, 0.0,  0.0]
+  R_Hip:      [0.0, 0.0,  0.0]
+
+# Optimization hyperparameters (used by fit_motion.py).
+optimizer:
+  shape_fit:
+    iters: 2000
+    lr: 0.05
+  motion_fit:
+    iters: 800
+    lr: 0.03
+    # Loss weights.
+    w_keypoint: 1.0
+    w_smooth_vel: 0.05
+    w_smooth_accel: 0.01
+    w_joint_limit: 10.0
+    w_root_orient: 5.0          # strong pull toward smpl_root_q * body_offset
+  resample_fps: 30
