@@ -1,11 +1,14 @@
 # Tahiti B1 — AMASS Motion Retargeting
 
-A ROS 2 workspace containing two packages:
+A ROS 2 workspace containing three packages:
 
 - `tahiti_b1_description` — URDF, meshes, and launch files for the
   Tahiti B1 31-DoF humanoid.
 - `tahiti_b1_retarget` — a gradient-IK pipeline that retargets AMASS
   human motion-capture clips to the Tahiti B1 skeleton.
+- `human_motion_viz` — standalone human-body visualizer for AMASS / SMPL
+  clips. Independent of the retargeting pipeline; used to sanity-check
+  what a source dataset clip looks like on a human body.
 
 The retargeter is modelled after the PHC / OmniH2O / ASAP recipe:
 differentiable forward kinematics in PyTorch, SMPL shape fit for limb
@@ -302,7 +305,7 @@ python -m tahiti_b1_retarget.postprocess --in out/amass_raw.pkl \
 
 # 4. visualize (needs a display)
 python -m tahiti_b1_retarget.viz_mujoco --mjcf "$MJCF" \
-  --motion out/amass_tahiti.pkl
+  --motion out/amass_raw.pkl
 ```
 
 Or the single convenience driver:
@@ -312,7 +315,90 @@ scripts/run_pipeline.sh "$SMPL" "$AMASS/SFU/0008/0008_Walking001_stageii.npz"
 
 ---
 
-## 8. Results so far
+## 8. Human-body visualizer (`human_motion_viz`)
+
+A separate, self-contained package for previewing the *source* AMASS
+clip on a human body — no robot, no retargeting. Useful for verifying
+what the dataset actually contains before / outside the IK pipeline.
+
+### 8.1 Layout
+
+```
+src/human_motion_viz/
+├── package.xml, setup.py, setup.cfg, resource/human_motion_viz, README.md
+├── configs/
+│   └── default.yaml                  # fps, gender, model_type, viewer styling
+└── human_motion_viz/
+    ├── amass_loader.py               # AMASS .npz → pose tensors (+ resample)
+    ├── smpl_pose.py                  # SMPL build + batched forward
+    ├── cli.py                        # `python -m human_motion_viz.cli ...`
+    └── viewers/
+        ├── skeleton_mpl.py           # matplotlib 3D stick-figure (live or mp4)
+        └── mesh_open3d.py            # interactive Open3D mesh viewer
+```
+
+`amass_loader.py` and `smpl_pose.py` are intentional duplicates of the
+relevant slices of `tahiti_b1_retarget.smpl_utils` so this package has
+zero import dependency on the retargeter.
+
+### 8.2 Backends
+
+| Backend | Deps | Use it for |
+|---------|------|-----------|
+| `skeleton` | matplotlib | Headless mp4/gif dumps, quick sanity checks. Always available. |
+| `mesh`     | open3d     | Interactive playback of the full SMPL surface. Hotkeys: `space` pause, `.`/`,` step, `r` rewind, `s` screenshot, `q` quit. |
+
+`--backend auto` picks `mesh` if `open3d` is importable, else `skeleton`.
+
+### 8.3 Usage
+
+```bash
+conda activate omnih2o
+export PYTHONPATH=$PWD/src/human_motion_viz:$PYTHONPATH
+export SMPL=/home/aditya/Projects/human2humanoid/data/smpl
+export AMASS=/home/aditya/Projects/human2humanoid/data/AMASS/AMASS_Complete
+
+# Interactive Open3D mesh viewer
+python -m human_motion_viz.cli \
+  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
+  --backend mesh
+
+# Matplotlib skeleton, save mp4 (headless OK)
+python -m human_motion_viz.cli \
+  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
+  --backend skeleton --save out/human_viz/walk_skeleton.mp4
+
+# Render with the shape-fit betas instead of the clip's own betas
+# (apples-to-apples body shape vs. the retargeted robot)
+python -m human_motion_viz.cli \
+  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
+  --backend mesh --betas-from out/shape_tahiti.pkl
+```
+
+CLI flags:
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--amass` | required | AMASS stageii `.npz` path |
+| `--backend` | `auto` | `auto` \| `skeleton` \| `mesh` |
+| `--smpl-model-dir` | `$SMPL` | folder with `SMPL_<GENDER>.pkl` (or its parent) |
+| `--gender` | clip's own | `neutral` \| `male` \| `female` |
+| `--model-type` | `smpl` | `smpl` \| `smplh` \| `smplx` |
+| `--num-betas` | `10` | |
+| `--fps` | `30` | resamples the clip if it differs |
+| `--betas-from` | none | shape pickle whose `betas` override the clip's |
+| `--save` | none | (skeleton only) write mp4/gif instead of showing live |
+| `--device` | `cpu` | torch device for SMPL forward |
+
+### 8.4 Verified
+
+- Skeleton backend renders `SFU/0008/0008_Walking001_stageii.npz`
+  (806 frames @ 30 Hz) to `out/human_viz/walk_skeleton.mp4` end-to-end.
+- Mesh backend imports cleanly against `open3d 0.19`.
+
+---
+
+## 9. Results so far
 
 Validation clip: `SFU/0008/0008_Walking001_stageii.npz`
 (3225 frames @ 120 Hz → 806 frames @ 30 Hz, 26.9 s of walking).
@@ -352,7 +438,7 @@ lean (consistent with human walking).
 
 ---
 
-## 9. Known limitations
+## 10. Known limitations
 
 - **CPU throughput**: 38 s/clip means a full AMASS pass (≈14 k clips)
   is 6 days. The code is already device-generic; switching to
@@ -376,7 +462,7 @@ lean (consistent with human walking).
 
 ---
 
-## 10. Provenance
+## 11. Provenance
 
 Retargeting recipe follows:
 

@@ -32,12 +32,20 @@ from . import rotations as R
 from .fk_batch import TahitiFK
 from .smpl_utils import (
     SMPL_JOINT_INDEX,
+    SMPL_JOINT_NAMES,
     AmassClip,
     build_smpl_model,
     load_amass_npz,
     resample_indices,
     smpl_joints_from_params,
 )
+
+# Must match fit_shape.LEG_JOINT_NAMES (kept in sync, not imported to avoid
+# circular config coupling).
+LEG_JOINT_NAMES = {
+    'L_Hip', 'R_Hip', 'L_Knee', 'R_Knee',
+    'L_Ankle', 'R_Ankle', 'L_Foot', 'R_Foot',
+}
 
 
 # ------------------------------------------------------------------ helpers
@@ -47,12 +55,20 @@ def _load_config(path: Path) -> dict:
 
 
 def _keypoint_spec(cfg: dict):
-    """Return (smpl_indices, link_names, local_offsets, weights)."""
+    """Return (smpl_indices, link_names, local_offsets, weights).
+
+    joint_matches entries may be [smpl, link, weight] or
+    [smpl, link, weight, [ox, oy, oz]] — the optional 4th element is a
+    local offset in the link frame that places the keypoint at the
+    SMPL joint's anatomical position (URDF link origins rarely sit at
+    the anatomical joint centre).
+    """
     smpl_idx, link_names, offsets, weights = [], [], [], []
     for p in cfg['joint_matches']:
         smpl_idx.append(SMPL_JOINT_INDEX[p[0]])
         link_names.append(p[1])
-        offsets.append([0.0, 0.0, 0.0])
+        off = list(p[3]) if len(p) >= 4 else [0.0, 0.0, 0.0]
+        offsets.append(off)
         weights.append(float(p[2]))
     for e in (cfg.get('extend_config') or []):
         smpl_idx.append(SMPL_JOINT_INDEX[e['smpl_match']])
@@ -83,11 +99,18 @@ def _smpl_joint_trajectory(
     smpl_model,
     clip: AmassClip,
     betas: torch.Tensor,           # (num_betas,)
-    scale: float,
+    leg_scale: float,
+    upper_scale: float,
     device,
     chunk: int = 256,
 ) -> torch.Tensor:
-    """Return SMPL body joint positions for every frame (T, 22, 3)."""
+    """Return SMPL body joint positions for every frame (T, J, 3).
+
+    Applies per-chain scaling around the SMPL pelvis: leg-chain joints
+    are scaled by ``leg_scale``, everything else by ``upper_scale``.
+    This preserves pelvis world position while matching the robot's
+    limb-length ratio (so the IK doesn't have to crouch to reach ankles).
+    """
     T = clip.pose_body.shape[0]
     out = []
     for s in range(0, T, chunk):
@@ -96,9 +119,21 @@ def _smpl_joint_trajectory(
         bp = torch.from_numpy(clip.pose_body[s:e]).float().to(device)
         tr = torch.from_numpy(clip.trans[s:e]).float().to(device)
         bt = betas.unsqueeze(0).expand(e - s, -1).to(device)
-        j = smpl_joints_from_params(smpl_model, bt, go, bp, tr)   # (b, 22, 3)
+        j = smpl_joints_from_params(smpl_model, bt, go, bp, tr)   # (b, J, 3)
         out.append(j.detach())
-    return torch.cat(out, dim=0) * scale
+    joints = torch.cat(out, dim=0)                                # (T, J, 3)
+    J = joints.shape[1]
+    leg_mask = torch.tensor(
+        [n in LEG_JOINT_NAMES for n in SMPL_JOINT_NAMES[:J]],
+        dtype=torch.bool, device=device,
+    )
+    per_joint_scale = torch.where(
+        leg_mask,
+        torch.tensor(leg_scale, device=device),
+        torch.tensor(upper_scale, device=device),
+    ).view(1, J, 1)
+    pelvis = joints[:, 0:1, :]
+    return pelvis + (joints - pelvis) * per_joint_scale
 
 
 def _global_rot_quat(cfg: dict, device, dtype) -> torch.Tensor:
@@ -151,11 +186,15 @@ def _solve_clip_ik(
     root_quat_init = R.quat_normalize(root_quat_init).detach()
     root_quat = root_quat_init.clone().requires_grad_(True)
     root_quat_init_detached = root_quat_init   # alias used by loss
-    # Joint angles start at mid-range.
+    # Joint angles start at zero (straight stance), clamped into [lo, hi].
+    # Mid-range init produced a catastrophic default pose on Tahiti B1
+    # (hip_roll mid ~= +/-1.35 rad, knee mid ~= +0.96 rad, elbow mid
+    # ~= +1.18 rad, etc.), which the smoothness regularizers then
+    # locked in -- that's the "old-man crouch" symptom.
     lo = fk.joint_limits[:, 0]
     hi = fk.joint_limits[:, 1]
-    mid = 0.5 * (lo + hi)
-    q = mid.detach().clone().to(device).unsqueeze(0).expand(T, -1).clone().requires_grad_(True)
+    zero_clamped = torch.maximum(torch.minimum(torch.zeros_like(lo), hi), lo)
+    q = zero_clamped.detach().clone().to(device).unsqueeze(0).expand(T, -1).clone().requires_grad_(True)
 
     opt_cfg = cfg['optimizer']['motion_fit']
     iters = int(opt_cfg['iters'])
@@ -165,6 +204,10 @@ def _solve_clip_ik(
     w_acc = float(opt_cfg['w_smooth_accel'])
     w_lim = float(opt_cfg['w_joint_limit'])
     w_root = float(opt_cfg['w_root_orient'])
+    # Pulls DOFs toward zero when keypoints are ambiguous -- prevents
+    # the IK from drifting into bent-knee / twisted-waist poses that
+    # still satisfy the loss.
+    w_neutral = float(opt_cfg.get('w_neutral', 0.0))
 
     optim = torch.optim.Adam([root_pos, root_quat, q], lr=lr)
     kp_w = kp_weights.to(device).view(1, -1, 1)
@@ -201,8 +244,11 @@ def _solve_clip_ik(
         dot = (rq * root_quat_init_detached).sum(dim=-1)
         loss_root = (1.0 - dot.abs()).mean()
 
+        loss_neutral = q.pow(2).mean()
+
         loss = (w_kp * loss_kp + w_vel * loss_vel + w_acc * loss_acc
-                + w_lim * loss_limit + w_root * loss_root)
+                + w_lim * loss_limit + w_root * loss_root
+                + w_neutral * loss_neutral)
         loss.backward()
         optim.step()
 
@@ -241,7 +287,10 @@ def fit_motion(
     smpl_idx = smpl_idx.to(device)
 
     betas = torch.from_numpy(np.asarray(shape['betas'], dtype=np.float32))
-    scale = float(shape['scale'])
+    # Per-chain scales (new); fall back to legacy scalar scale if absent.
+    _fallback = float(shape['scale'])
+    leg_scale = float(shape.get('leg_scale', _fallback))
+    upper_scale = float(shape.get('upper_scale', _fallback))
     gender = str(shape.get('gender', 'neutral'))
     model_type = str(shape.get('model_type', cfg.get('smpl_model', 'smpl')))
     smpl_model = build_smpl_model(smpl_model_dir, gender=gender,
@@ -266,8 +315,9 @@ def fit_motion(
         clip.root_orient = clip.root_orient[keep]
         clip.trans = clip.trans[keep]
 
-        # SMPL FK -> joint positions (T, J, 3). Scaled to match robot.
-        joints = _smpl_joint_trajectory(smpl_model, clip, betas, scale, device)
+        # SMPL FK -> joint positions (T, J, 3). Per-chain scaled to match robot.
+        joints = _smpl_joint_trajectory(smpl_model, clip, betas,
+                                        leg_scale, upper_scale, device)
         joints = _rotate_joints(joints, g_q)
 
         kp_target = joints.index_select(1, smpl_idx).contiguous()  # (T, K, 3)

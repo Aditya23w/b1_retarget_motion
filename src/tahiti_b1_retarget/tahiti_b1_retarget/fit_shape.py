@@ -25,9 +25,17 @@ from . import rotations as R
 from .fk_batch import TahitiFK
 from .smpl_utils import (
     SMPL_JOINT_INDEX,
+    SMPL_JOINT_NAMES,
     build_smpl_model,
     smpl_joints_from_params,
 )
+
+# Leg chain (pelvis-relative). Humans and humanoids almost always have
+# different arm-to-leg length ratios, so we fit two scales instead of one.
+LEG_JOINT_NAMES = {
+    'L_Hip', 'R_Hip', 'L_Knee', 'R_Knee',
+    'L_Ankle', 'R_Ankle', 'L_Foot', 'R_Foot',
+}
 
 
 def _load_config(path: Path) -> dict:
@@ -44,7 +52,12 @@ def _robot_keypoints_in_zero_pose(fk: TahitiFK, cfg: dict, device) -> torch.Tens
 
     pairs = cfg['joint_matches']
     link_names = [p[1] for p in pairs]
-    kp = fk.keypoint_positions(link_pos, link_quat, link_names)[0]  # (K, 3)
+    # Optional per-match local offset as a 4th element (see fit_motion._keypoint_spec).
+    offs_primary = torch.tensor(
+        [list(p[3]) if len(p) >= 4 else [0.0, 0.0, 0.0] for p in pairs],
+        device=device, dtype=torch.float32,
+    )
+    kp = fk.keypoint_positions(link_pos, link_quat, link_names, offs_primary)[0]  # (K, 3)
 
     extend = cfg.get('extend_config', []) or []
     if extend:
@@ -68,6 +81,28 @@ def _keypoint_weights(cfg: dict, device) -> torch.Tensor:
     for e in (cfg.get('extend_config') or []):
         w.append(float(e.get('weight', 1.0)))
     return torch.tensor(w, dtype=torch.float32, device=device)
+
+
+def _zero_body_with_pose_modifier(cfg: dict, device) -> torch.Tensor:
+    """Return a (1, 63) body_pose equal to zero except where ``smpl_pose_modifier``
+    overrides specific SMPL joint axis-angles. The robot's URDF zero pose has
+    arms at the sides, but SMPL's zero body_pose is a T-pose -- so without
+    this preconditioning the shape fit tries to reconcile two very different
+    rest poses by shrinking the upper body.
+    """
+    body = torch.zeros(1, 63, device=device)
+    mod = cfg.get('smpl_pose_modifier') or {}
+    for name, aa in mod.items():
+        if name not in SMPL_JOINT_INDEX:
+            continue
+        smpl_j = SMPL_JOINT_INDEX[name]
+        # body_pose covers SMPL joints 1..21 (pelvis excluded); joints 22/23
+        # (hands) aren't in body_pose for SMPL-H/X either, skip them here.
+        if smpl_j < 1 or smpl_j > 21:
+            continue
+        off = (smpl_j - 1) * 3
+        body[0, off:off + 3] = torch.tensor(aa, dtype=body.dtype, device=device)
+    return body
 
 
 def fit_shape(
@@ -99,32 +134,63 @@ def fit_shape(
         p.requires_grad_(False)
 
     # Global rotation (SMPL frame -> Tahiti frame). Prefer rpy if given.
+    # This `user_q` is any extra yaw/alignment the user configures; below we
+    # compose it with a fixed rotation that maps canonical SMPL body axes
+    # to Tahiti body axes (see below).
     if 'global_rot_rpy' in cfg:
         g_rpy = torch.tensor(cfg['global_rot_rpy'], dtype=torch.float32, device=device)
-        g_q = R.rpy_to_quat(g_rpy).unsqueeze(0)                    # (1, 4)
+        user_q = R.rpy_to_quat(g_rpy).unsqueeze(0)                 # (1, 4)
     else:
         g_aa = torch.tensor(cfg.get('global_rot_axis_angle', [0.0, 0.0, 0.0]),
                             dtype=torch.float32, device=device)
         g_ang = g_aa.norm()
         if g_ang > 1e-8:
-            g_q = R.axis_angle_to_quat((g_aa / g_ang).unsqueeze(0),
-                                        g_ang.unsqueeze(0))
+            user_q = R.axis_angle_to_quat((g_aa / g_ang).unsqueeze(0),
+                                           g_ang.unsqueeze(0))
         else:
-            g_q = R.identity_quat((1,), device=device, dtype=torch.float32)
+            user_q = R.identity_quat((1,), device=device, dtype=torch.float32)
+
+    # After SMPL FK with global_orient=y_up_to_z_up the joints are in a Z-up
+    # frame where body-left = +X, body-forward = -Y. Tahiti body convention
+    # is forward = +X, left = +Y, up = +Z -- so we need an additional +90 deg
+    # rotation about Z to finish the alignment. Without this step the shape
+    # fit matches robot keypoints to SMPL joints that still live in SMPL's
+    # body-axis convention, and the optimizer compensates by shrinking the
+    # upper-body scale (we observed upper_scale collapsing to ~0.43).
+    align_q = R.rpy_to_quat(
+        torch.tensor([0.0, 0.0, 1.5707963], dtype=torch.float32, device=device),
+    ).unsqueeze(0)
+    g_q = R.quat_normalize(R.quat_mul(user_q, align_q))
 
     betas = torch.zeros(1, num_betas, device=device, requires_grad=True)
-    log_scale = torch.zeros(1, device=device, requires_grad=True)
+    log_scale_leg = torch.zeros(1, device=device, requires_grad=True)
+    log_scale_upper = torch.zeros(1, device=device, requires_grad=True)
+
+    # Per-joint mask so (J,) scaling is a cheap `where(leg_mask, s_leg, s_up)`.
+    leg_mask_cpu = torch.tensor(
+        [n in LEG_JOINT_NAMES for n in SMPL_JOINT_NAMES],
+        dtype=torch.bool,
+    )
+    leg_mask = leg_mask_cpu.to(device)
 
     iters = int(cfg['optimizer']['shape_fit']['iters'])
     lr = float(cfg['optimizer']['shape_fit']['lr'])
-    opt = torch.optim.Adam([betas, log_scale], lr=lr)
+    opt = torch.optim.Adam([betas, log_scale_leg, log_scale_upper], lr=lr)
 
     # Canonical SMPL is Y-up; AMASS clips apply a Y-up -> Z-up rotation inside
     # root_orient. To keep shape fit and motion fit in the same world frame,
     # bake that same Y-up -> Z-up rotation into global_orient for shape fit.
     y_up_to_z_up = torch.tensor([[1.5707963, 0.0, 0.0]], device=device,
                                  dtype=torch.float32)              # (1, 3)
-    zero_body = torch.zeros(1, 63, device=device)
+    # Optionally precondition SMPL's rest pose (e.g. rotate arms down to
+    # match robot URDF zero pose). Off by default because the axis-angles
+    # in ``smpl_pose_modifier`` depend on SMPL's local joint frames and
+    # need to be tuned with viz_mujoco.py before use -- default values in
+    # the repo's yaml were not verified and make shape fit worse.
+    if cfg.get('apply_pose_modifier_in_shape_fit', False):
+        zero_body = _zero_body_with_pose_modifier(cfg, device)
+    else:
+        zero_body = torch.zeros(1, 63, device=device)
     zero_trans = torch.zeros(1, 3, device=device)
 
     pbar = trange(iters, desc='shape_fit')
@@ -139,8 +205,12 @@ def fit_shape(
         J = anchored.shape[1]
         q_rep = g_q.unsqueeze(1).expand(1, J, -1)
         rotated = R.quat_rotate_vec(q_rep, anchored)
-        scale = torch.exp(log_scale)
-        scaled = rotated * scale
+        scale_leg = torch.exp(log_scale_leg)
+        scale_upper = torch.exp(log_scale_upper)
+        per_joint_scale = torch.where(
+            leg_mask[:J], scale_leg.expand(J), scale_upper.expand(J),
+        )                                                           # (J,)
+        scaled = rotated * per_joint_scale.view(1, J, 1)
         pred = scaled[0].index_select(0, smpl_idx)                 # (K, 3)
         kp_loss = (weights * (pred - target_kp).pow(2)).mean()
         # Beta regularizer keeps the shape realistic (SMPL betas are usually
@@ -151,11 +221,17 @@ def fit_shape(
         loss.backward()
         opt.step()
         if it % 100 == 0:
-            pbar.set_postfix(loss=float(loss.item()), scale=float(scale.item()))
+            pbar.set_postfix(loss=float(loss.item()),
+                             s_leg=float(scale_leg.item()),
+                             s_up=float(scale_upper.item()))
 
+    leg_scale_v = float(torch.exp(log_scale_leg).detach().cpu().item())
+    upper_scale_v = float(torch.exp(log_scale_upper).detach().cpu().item())
     result = {
         'betas': betas.detach().cpu().numpy().squeeze(0),
-        'scale': float(torch.exp(log_scale).detach().cpu().numpy().squeeze()),
+        'scale': 0.5 * (leg_scale_v + upper_scale_v),  # back-compat avg
+        'leg_scale': leg_scale_v,
+        'upper_scale': upper_scale_v,
         'target_keypoints': target_kp.cpu().numpy(),
         'link_names': [p[1] for p in cfg['joint_matches']] +
                       [e['parent_link'] for e in (cfg.get('extend_config') or [])],

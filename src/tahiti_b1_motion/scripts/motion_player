@@ -1,0 +1,5 @@
+#!/usr/bin/python3
+from tahiti_b1_motion.motion_player import main
+
+if __name__ == '__main__':
+    main()

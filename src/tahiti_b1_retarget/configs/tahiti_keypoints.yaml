@@ -27,18 +27,24 @@ global_rot_rpy: [0.0, 0.0, 0.0]
 # As quaternion (wxyz): 120deg rotation about axis -(1,1,1)/sqrt(3).
 body_frame_offset_quat: [0.5, -0.5, -0.5, -0.5]
 
-# Primary keypoint pairs: each entry is [smpl_joint_name, tahiti_link_name, weight].
-# Weights are relative; translation losses are summed weighted.
+# Primary keypoint pairs: each entry is
+#   [smpl_joint_name, tahiti_link_name, weight]                       or
+#   [smpl_joint_name, tahiti_link_name, weight, [ox, oy, oz]]
+# The optional 4th element is a local offset in the link's frame -- use
+# it whenever a URDF link's origin does not coincide with the SMPL
+# joint's anatomical centre (e.g. `torso_link` sits at the BASE of the
+# chest, 9 cm behind the pelvis, so its origin is ~30 cm below where
+# SMPL puts Spine3 and the waist saturates trying to close that gap).
 joint_matches:
   - [Pelvis,     pelvis,                    1.0]
-  - [L_Hip,      left_hip_pitch_link,       1.0]
-  - [R_Hip,      right_hip_pitch_link,      1.0]
-  - [L_Knee,     left_knee_link,            1.0]
-  - [R_Knee,     right_knee_link,           1.0]
+  - [L_Hip,      left_hip_pitch_link,       1.0, [0.0, -0.035,  0.025]]
+  - [R_Hip,      right_hip_pitch_link,      1.0, [0.0,  0.035,  0.025]]
+  - [L_Knee,     left_knee_link,            1.0, [0.0, -0.055,  0.0]]
+  - [R_Knee,     right_knee_link,           1.0, [0.0,  0.055,  0.0]]
   - [L_Ankle,    left_ankle_pitch_link,     1.0]
   - [R_Ankle,    right_ankle_pitch_link,    1.0]
-  - [Spine1,     waist_yaw_link,            0.5]
-  - [Spine3,     torso_link,                0.8]
+  - [Spine1,     waist_yaw_link,            0.5, [0.0, 0.0, 0.07]]
+  - [Spine3,     torso_link,                0.5, [0.0925, 0.0, 0.25]]
   - [Neck,       neck_yaw_link,             0.5]
   - [L_Shoulder, left_shoulder_pitch_link,  1.0]
   - [R_Shoulder, right_shoulder_pitch_link, 1.0]
@@ -105,4 +111,5 @@ optimizer:
     w_smooth_accel: 0.01
     w_joint_limit: 10.0
     w_root_orient: 5.0          # strong pull toward smpl_root_q * body_offset
+    w_neutral: 0.02             # bias DOFs toward zero to avoid bent-knee crouch
   resample_fps: 30
