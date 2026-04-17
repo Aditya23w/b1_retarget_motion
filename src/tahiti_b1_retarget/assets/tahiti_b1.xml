@@ -125,7 +125,7 @@
         <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="waist_yaw_link"/>
         <body name="waist_pitch_link" pos="0 0.04025 0.0755">
           <inertial pos="-0.108717 -0.0406682 0.0272727" quat="0.91203 0.287754 -0.242748 -0.162704" mass="3.4556" diaginertia="0.00588002 0.0053455 0.00456862"/>
-          <joint name="waist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.52 0.52" actuatorfrcrange="-85 85"/>
+          <joint name="waist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.87 0.87" actuatorfrcrange="-85 85"/>
           <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.752941 0.752941 0.752941 1" mesh="waist_pitch_link"/>
           <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="waist_pitch_link"/>
           <body name="torso_link" pos="-0.0925 -0.04025 0.03">
@@ -142,7 +142,7 @@
               <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="left_shoulder_pitch_link"/>
               <body name="left_shoulder_roll_link" pos="0.037988 0.07537 -0.0040807">
                 <inertial pos="-0.0396925 0.000466431 -0.109971" quat="0.999993 0.0002161 -0.00359568 -0.000676973" mass="2.473" diaginertia="0.00636281 0.00518225 0.00319655"/>
-                <joint name="left_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.17 3.25" actuatorfrcrange="-43 43"/>
+                <joint name="left_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-1.57 3.25" actuatorfrcrange="-43 43"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.752941 0.752941 0.752941 1" mesh="left_shoulder_roll_link"/>
                 <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="left_shoulder_roll_link"/>
                 <body name="left_shoulder_yaw_link" pos="-0.0398 0 -0.169">
@@ -184,7 +184,7 @@
               <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="right_shoulder_pitch_link"/>
               <body name="right_shoulder_roll_link" pos="0.037988 -0.07537 -0.0040807">
                 <inertial pos="-0.0396307 -0.000413646 -0.109971" quat="0.999993 0.000460213 -0.00379218 0.000329633" mass="2.473" diaginertia="0.00636312 0.00518196 0.00319653"/>
-                <joint name="right_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-3.25 0.17" actuatorfrcrange="-43 43"/>
+                <joint name="right_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-3.25 1.57" actuatorfrcrange="-43 43"/>
                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.752941 0.752941 0.752941 1" mesh="right_shoulder_roll_link"/>
                 <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="right_shoulder_roll_link"/>
                 <body name="right_shoulder_yaw_link" pos="-0.0398 0 -0.169">

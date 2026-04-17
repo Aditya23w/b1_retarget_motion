@@ -30,12 +30,20 @@ from .smpl_utils import (
     smpl_joints_from_params,
 )
 
-# Leg chain (pelvis-relative). Humans and humanoids almost always have
-# different arm-to-leg length ratios, so we fit two scales instead of one.
+# Three pelvis-relative chains with independent scales. Humans and
+# humanoids rarely share a single length ratio across the body -- an arm
+# scale good for torso usually makes arms unreachable, locking the IK at
+# joint limits. Three scales let each chain converge to its own value.
 LEG_JOINT_NAMES = {
     'L_Hip', 'R_Hip', 'L_Knee', 'R_Knee',
     'L_Ankle', 'R_Ankle', 'L_Foot', 'R_Foot',
 }
+ARM_JOINT_NAMES = {
+    'L_Collar', 'R_Collar', 'L_Shoulder', 'R_Shoulder',
+    'L_Elbow', 'R_Elbow', 'L_Wrist', 'R_Wrist', 'L_Hand', 'R_Hand',
+}
+# Everything else (Pelvis + Spine1/2/3 + Neck + Head) goes in the torso
+# group. Pelvis scale is a no-op since shape fit anchors at origin.
 
 
 def _load_config(path: Path) -> dict:
@@ -77,9 +85,22 @@ def _smpl_target_indices(cfg: dict) -> torch.Tensor:
 
 
 def _keypoint_weights(cfg: dict, device) -> torch.Tensor:
-    w = [float(p[2]) for p in cfg['joint_matches']]
+    """Keypoint weights for shape fit.
+
+    Arm-chain keypoints (shoulders, elbows, wrists, hands) are forced to
+    zero here because SMPL's canonical T-pose has arms extended laterally
+    while the Tahiti URDF zero pose has arms at the sides -- no
+    pelvis-relative scaling can reconcile both, and letting those
+    keypoints contribute collapses ``arm_scale`` to ~0.55 which then
+    makes walking arms track unreachably-close wrist targets in motion
+    fit. Motion fit still uses the full weights in yaml.
+    """
+    w = []
+    for p in cfg['joint_matches']:
+        w.append(0.0 if p[0] in ARM_JOINT_NAMES else float(p[2]))
     for e in (cfg.get('extend_config') or []):
-        w.append(float(e.get('weight', 1.0)))
+        w.append(0.0 if e['smpl_match'] in ARM_JOINT_NAMES
+                 else float(e.get('weight', 1.0)))
     return torch.tensor(w, dtype=torch.float32, device=device)
 
 
@@ -164,18 +185,29 @@ def fit_shape(
 
     betas = torch.zeros(1, num_betas, device=device, requires_grad=True)
     log_scale_leg = torch.zeros(1, device=device, requires_grad=True)
-    log_scale_upper = torch.zeros(1, device=device, requires_grad=True)
+    log_scale_torso = torch.zeros(1, device=device, requires_grad=True)
+    # arm_scale is held at 1.0: SMPL and B1 arm lengths are close and the
+    # T-pose vs arms-down mismatch prevents a meaningful arm-scale solve
+    # from keypoints alone (see ``_keypoint_weights`` for why arm weights
+    # are zeroed in shape fit).
 
-    # Per-joint mask so (J,) scaling is a cheap `where(leg_mask, s_leg, s_up)`.
+    # Per-joint mask so (J,) scaling is a cheap indexing op.
     leg_mask_cpu = torch.tensor(
         [n in LEG_JOINT_NAMES for n in SMPL_JOINT_NAMES],
         dtype=torch.bool,
     )
+    arm_mask_cpu = torch.tensor(
+        [n in ARM_JOINT_NAMES for n in SMPL_JOINT_NAMES],
+        dtype=torch.bool,
+    )
     leg_mask = leg_mask_cpu.to(device)
+    arm_mask = arm_mask_cpu.to(device)
 
     iters = int(cfg['optimizer']['shape_fit']['iters'])
     lr = float(cfg['optimizer']['shape_fit']['lr'])
-    opt = torch.optim.Adam([betas, log_scale_leg, log_scale_upper], lr=lr)
+    opt = torch.optim.Adam(
+        [betas, log_scale_leg, log_scale_torso], lr=lr,
+    )
 
     # Canonical SMPL is Y-up; AMASS clips apply a Y-up -> Z-up rotation inside
     # root_orient. To keep shape fit and motion fit in the same world frame,
@@ -206,9 +238,14 @@ def fit_shape(
         q_rep = g_q.unsqueeze(1).expand(1, J, -1)
         rotated = R.quat_rotate_vec(q_rep, anchored)
         scale_leg = torch.exp(log_scale_leg)
-        scale_upper = torch.exp(log_scale_upper)
+        scale_torso = torch.exp(log_scale_torso)
+        scale_arm = torch.ones((), device=device)   # held constant
+        s_leg_j = scale_leg.expand(J)
+        s_arm_j = scale_arm.expand(J)
+        s_torso_j = scale_torso.expand(J)
         per_joint_scale = torch.where(
-            leg_mask[:J], scale_leg.expand(J), scale_upper.expand(J),
+            leg_mask[:J], s_leg_j,
+            torch.where(arm_mask[:J], s_arm_j, s_torso_j),
         )                                                           # (J,)
         scaled = rotated * per_joint_scale.view(1, J, 1)
         pred = scaled[0].index_select(0, smpl_idx)                 # (K, 3)
@@ -223,14 +260,19 @@ def fit_shape(
         if it % 100 == 0:
             pbar.set_postfix(loss=float(loss.item()),
                              s_leg=float(scale_leg.item()),
-                             s_up=float(scale_upper.item()))
+                             s_tor=float(scale_torso.item()))
 
     leg_scale_v = float(torch.exp(log_scale_leg).detach().cpu().item())
-    upper_scale_v = float(torch.exp(log_scale_upper).detach().cpu().item())
+    arm_scale_v = 1.0   # held constant; see notes above
+    torso_scale_v = float(torch.exp(log_scale_torso).detach().cpu().item())
+    # upper_scale kept for back-compat as mean of arm/torso.
+    upper_scale_v = 0.5 * (arm_scale_v + torso_scale_v)
     result = {
         'betas': betas.detach().cpu().numpy().squeeze(0),
-        'scale': 0.5 * (leg_scale_v + upper_scale_v),  # back-compat avg
+        'scale': (leg_scale_v + arm_scale_v + torso_scale_v) / 3.0,
         'leg_scale': leg_scale_v,
+        'arm_scale': arm_scale_v,
+        'torso_scale': torso_scale_v,
         'upper_scale': upper_scale_v,
         'target_keypoints': target_kp.cpu().numpy(),
         'link_names': [p[1] for p in cfg['joint_matches']] +

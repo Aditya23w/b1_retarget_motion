@@ -628,7 +628,7 @@
     <parent link="waist_yaw_link" />
     <child link="waist_pitch_link" />
     <axis xyz="0 1 0" />
-    <limit lower="-0.52" upper="0.52" effort="85" velocity="10.472" />
+    <limit lower="-0.87" upper="0.87" effort="85" velocity="10.472" />
   </joint>
   <link name="torso_link">
     <inertial>
@@ -745,7 +745,7 @@
     <parent link="left_shoulder_pitch_link" />
     <child link="left_shoulder_roll_link" />
     <axis xyz="1 0 0" />
-    <limit lower="-0.17" upper="3.25" effort="43" velocity="13.299" />
+    <limit lower="-1.57" upper="3.25" effort="43" velocity="13.299" />
   </joint>
   <link name="left_shoulder_yaw_link">
     <inertial>
@@ -1018,7 +1018,7 @@
     <parent link="right_shoulder_pitch_link" />
     <child link="right_shoulder_roll_link" />
     <axis xyz="1 0 0" />
-    <limit lower="-3.25" upper="0.17" effort="43" velocity="13.299" />
+    <limit lower="-3.25" upper="1.57" effort="43" velocity="13.299" />
   </joint>
   <link name="right_shoulder_yaw_link">
     <inertial>

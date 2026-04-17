@@ -40,11 +40,15 @@ from .smpl_utils import (
     smpl_joints_from_params,
 )
 
-# Must match fit_shape.LEG_JOINT_NAMES (kept in sync, not imported to avoid
-# circular config coupling).
+# Must match fit_shape.LEG_JOINT_NAMES / ARM_JOINT_NAMES (kept in sync,
+# not imported to avoid circular config coupling).
 LEG_JOINT_NAMES = {
     'L_Hip', 'R_Hip', 'L_Knee', 'R_Knee',
     'L_Ankle', 'R_Ankle', 'L_Foot', 'R_Foot',
+}
+ARM_JOINT_NAMES = {
+    'L_Collar', 'R_Collar', 'L_Shoulder', 'R_Shoulder',
+    'L_Elbow', 'R_Elbow', 'L_Wrist', 'R_Wrist', 'L_Hand', 'R_Hand',
 }
 
 
@@ -100,16 +104,19 @@ def _smpl_joint_trajectory(
     clip: AmassClip,
     betas: torch.Tensor,           # (num_betas,)
     leg_scale: float,
-    upper_scale: float,
+    arm_scale: float,
+    torso_scale: float,
     device,
     chunk: int = 256,
 ) -> torch.Tensor:
     """Return SMPL body joint positions for every frame (T, J, 3).
 
     Applies per-chain scaling around the SMPL pelvis: leg-chain joints
-    are scaled by ``leg_scale``, everything else by ``upper_scale``.
-    This preserves pelvis world position while matching the robot's
-    limb-length ratio (so the IK doesn't have to crouch to reach ankles).
+    are scaled by ``leg_scale``, arm-chain joints by ``arm_scale``,
+    torso/neck/head by ``torso_scale``. Without a separate arm scale,
+    a single "upper" scale averages arm and torso requirements and ends
+    up so small (~0.66) that arm-chain keypoints collapse to within the
+    robot's shoulder reach, locking the IK at joint limits.
     """
     T = clip.pose_body.shape[0]
     out = []
@@ -123,14 +130,17 @@ def _smpl_joint_trajectory(
         out.append(j.detach())
     joints = torch.cat(out, dim=0)                                # (T, J, 3)
     J = joints.shape[1]
-    leg_mask = torch.tensor(
-        [n in LEG_JOINT_NAMES for n in SMPL_JOINT_NAMES[:J]],
-        dtype=torch.bool, device=device,
-    )
+    names = SMPL_JOINT_NAMES[:J]
+    leg_mask = torch.tensor([n in LEG_JOINT_NAMES for n in names],
+                            dtype=torch.bool, device=device)
+    arm_mask = torch.tensor([n in ARM_JOINT_NAMES for n in names],
+                            dtype=torch.bool, device=device)
+    s_leg = torch.tensor(leg_scale, device=device)
+    s_arm = torch.tensor(arm_scale, device=device)
+    s_tor = torch.tensor(torso_scale, device=device)
     per_joint_scale = torch.where(
-        leg_mask,
-        torch.tensor(leg_scale, device=device),
-        torch.tensor(upper_scale, device=device),
+        leg_mask, s_leg,
+        torch.where(arm_mask, s_arm, s_tor),
     ).view(1, J, 1)
     pelvis = joints[:, 0:1, :]
     return pelvis + (joints - pelvis) * per_joint_scale
@@ -287,10 +297,12 @@ def fit_motion(
     smpl_idx = smpl_idx.to(device)
 
     betas = torch.from_numpy(np.asarray(shape['betas'], dtype=np.float32))
-    # Per-chain scales (new); fall back to legacy scalar scale if absent.
+    # Per-chain scales (new); fall back sensibly for older shape pkls.
     _fallback = float(shape['scale'])
     leg_scale = float(shape.get('leg_scale', _fallback))
-    upper_scale = float(shape.get('upper_scale', _fallback))
+    _upper_fallback = float(shape.get('upper_scale', _fallback))
+    arm_scale = float(shape.get('arm_scale', _upper_fallback))
+    torso_scale = float(shape.get('torso_scale', _upper_fallback))
     gender = str(shape.get('gender', 'neutral'))
     model_type = str(shape.get('model_type', cfg.get('smpl_model', 'smpl')))
     smpl_model = build_smpl_model(smpl_model_dir, gender=gender,
@@ -317,7 +329,8 @@ def fit_motion(
 
         # SMPL FK -> joint positions (T, J, 3). Per-chain scaled to match robot.
         joints = _smpl_joint_trajectory(smpl_model, clip, betas,
-                                        leg_scale, upper_scale, device)
+                                        leg_scale, arm_scale, torso_scale,
+                                        device)
         joints = _rotate_joints(joints, g_q)
 
         kp_target = joints.index_select(1, smpl_idx).contiguous()  # (T, K, 3)

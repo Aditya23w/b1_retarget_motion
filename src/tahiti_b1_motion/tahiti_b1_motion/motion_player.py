@@ -21,6 +21,7 @@ from typing import Dict, List
 
 import numpy as np
 import rclpy
+from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import TransformStamped
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
@@ -34,6 +35,16 @@ def _actuated_joints_in_urdf_order(urdf_path: Path) -> List[str]:
     root = ET.parse(str(urdf_path)).getroot()
     return [j.get('name') for j in root.findall('joint')
             if j.get('type') in _MOVING_JOINT_TYPES]
+
+
+def _enforce_quat_hemisphere(q: np.ndarray) -> np.ndarray:
+    # Flip signs so consecutive quats lie in the same hemisphere; prevents
+    # tf2 slerp from taking the "long way" and producing visible jerks.
+    out = q.copy()
+    for i in range(1, out.shape[0]):
+        if float(np.dot(out[i - 1], out[i])) < 0.0:
+            out[i] = -out[i]
+    return out
 
 
 class MotionPlayer(Node):
@@ -78,8 +89,11 @@ class MotionPlayer(Node):
         self._joint_names = _actuated_joints_in_urdf_order(urdf_path)
         self._dof_pos = np.asarray(clip['dof_pos'], dtype=np.float64)
         self._root_trans = np.asarray(clip['root_trans'], dtype=np.float64)
-        self._root_rot = np.asarray(clip['root_rot'], dtype=np.float64)  # wxyz
+        self._root_rot = _enforce_quat_hemisphere(
+            np.asarray(clip['root_rot'], dtype=np.float64))  # wxyz
         fps = float(clip.get('fps', 30.0))
+        self._fps = fps
+        self._rate_scale = float(rate_scale)
         self._T = int(self._dof_pos.shape[0])
 
         if self._dof_pos.shape[1] != len(self._joint_names):
@@ -90,6 +104,7 @@ class MotionPlayer(Node):
         self._pub = self.create_publisher(JointState, 'joint_states', 10)
         self._tf = TransformBroadcaster(self)
         self._t = 0
+        self._start_ns = self.get_clock().now().nanoseconds
         period = 1.0 / max(fps * rate_scale, 1e-3)
         self._timer = self.create_timer(period, self._tick)
 
@@ -102,18 +117,18 @@ class MotionPlayer(Node):
         return self.get_parameter(name).get_parameter_value().string_value
 
     def _tick(self) -> None:
-        now = self.get_clock().now().to_msg()
         t = self._t
+        stamp = self._frame_stamp(t)
 
         js = JointState()
-        js.header.stamp = now
+        js.header.stamp = stamp
         js.name = list(self._joint_names)
         js.position = self._dof_pos[t].tolist()
         self._pub.publish(js)
 
         w, x, y, z = self._root_rot[t]
         tf = TransformStamped()
-        tf.header.stamp = now
+        tf.header.stamp = stamp
         tf.header.frame_id = self._world
         tf.child_frame_id = self._base
         tf.transform.translation.x = float(self._root_trans[t, 0])
@@ -129,10 +144,19 @@ class MotionPlayer(Node):
         if self._t >= self._T:
             if self._loop:
                 self._t = 0
+                self._start_ns = self.get_clock().now().nanoseconds
             else:
                 self.get_logger().info('clip finished; exiting')
                 self._timer.cancel()
                 rclpy.shutdown()
+
+    def _frame_stamp(self, t: int) -> TimeMsg:
+        dt_ns = int(round(t * 1e9 / max(self._fps * self._rate_scale, 1e-3)))
+        total_ns = self._start_ns + dt_ns
+        msg = TimeMsg()
+        msg.sec = int(total_ns // 1_000_000_000)
+        msg.nanosec = int(total_ns % 1_000_000_000)
+        return msg
 
 
 def main() -> None:
