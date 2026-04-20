@@ -4,14 +4,14 @@
 # Usage: scripts/run_pipeline.sh <smpl_model_dir> <amass_glob> [out_dir]
 #   smpl_model_dir : folder with SMPLH_NEUTRAL.pkl etc.
 #   amass_glob     : shell glob pointing at AMASS .npz files
-#   out_dir        : default ./out
+#   out_dir        : default <repo>/src/data/tahiti_b1
 set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 
 SMPL_DIR=${1:?"smpl_model_dir required"}
 AMASS_GLOB=${2:?"amass glob required"}
-OUT=${3:-out}
-
-REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+OUT=${3:-${REPO_ROOT}/src/data/tahiti_b1}
 URDF="${REPO_ROOT}/src/tahiti_b1_description/urdf/tahiti_b1.urdf"
 MESHES="${REPO_ROOT}/src/tahiti_b1_description/meshes"
 CFG="${REPO_ROOT}/src/tahiti_b1_retarget/configs/tahiti_keypoints.yaml"

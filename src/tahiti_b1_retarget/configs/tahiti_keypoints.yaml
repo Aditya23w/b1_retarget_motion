@@ -46,8 +46,11 @@ joint_matches:
   - [Spine1,     waist_yaw_link,            0.5, [0.0, 0.0, 0.07]]
   - [Spine3,     torso_link,                0.5, [0.0925, 0.0, 0.25]]
   - [Neck,       neck_yaw_link,             0.5]
-  - [L_Shoulder, left_shoulder_pitch_link,  1.0]
-  - [R_Shoulder, right_shoulder_pitch_link, 1.0]
+  # Shoulder weight 2.0: shoulders are the root of the arm chain, and a
+  # shoulder position error propagates down through elbow, wrist, hand.
+  # Up-weighting shoulders caps that cascaded error at the chain root.
+  - [L_Shoulder, left_shoulder_pitch_link,  2.0]
+  - [R_Shoulder, right_shoulder_pitch_link, 2.0]
   - [L_Elbow,    left_elbow_link,           1.0]
   - [R_Elbow,    right_elbow_link,          1.0]
   - [L_Wrist,    left_wrist_yaw_link,       1.0]
@@ -57,11 +60,14 @@ joint_matches:
 # link's local frame. Used to approximate SMPL joints for which Tahiti has
 # no direct link (toes, head, hands).
 extend_config:
+  # Head weight 1.0 (up from 0.5): after arm_scale was unhooked from 1.0
+  # the IK re-prioritized to satisfy the arm chain and head drift grew by
+  # ~10 mm per clip. Restoring head priority brings it back in line.
   - name: head
     parent_link: neck_pitch_link
     local_offset: [0.0, 0.0, 0.12]   # ~12 cm up from neck pitch
     smpl_match: Head
-    weight: 0.5
+    weight: 1.0
   - name: left_toe
     parent_link: left_ankle_pitch_link
     local_offset: [0.12, 0.0, -0.04]  # forward along foot, slightly down

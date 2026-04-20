@@ -42,8 +42,72 @@ ARM_JOINT_NAMES = {
     'L_Collar', 'R_Collar', 'L_Shoulder', 'R_Shoulder',
     'L_Elbow', 'R_Elbow', 'L_Wrist', 'R_Wrist', 'L_Hand', 'R_Hand',
 }
-# Everything else (Pelvis + Spine1/2/3 + Neck + Head) goes in the torso
+HEAD_JOINT_NAMES = {'Head'}
+# Everything else (Pelvis + Spine1/2/3 + Neck + Collars) goes in the torso
 # group. Pelvis scale is a no-op since shape fit anchors at origin.
+
+# SMPL kinematic parent for each body joint. Used to derive the
+# (child, parent) bone pairs whose lengths are matched against the URDF.
+# Bone length is pose-invariant (joints rotate around their parent but the
+# offset is fixed), so this is the clean signal for fitting per-chain
+# scale -- in particular ``arm_scale``, which can't be solved from a T-pose
+# vs URDF-zero keypoint MSE because the arms point in opposite directions.
+SMPL_PARENT_MAP = {
+    'L_Hip': 'Pelvis', 'R_Hip': 'Pelvis',
+    'L_Knee': 'L_Hip', 'R_Knee': 'R_Hip',
+    'L_Ankle': 'L_Knee', 'R_Ankle': 'R_Knee',
+    'L_Foot': 'L_Ankle', 'R_Foot': 'R_Ankle',
+    'Spine1': 'Pelvis', 'Spine2': 'Spine1', 'Spine3': 'Spine2',
+    'Neck': 'Spine3', 'Head': 'Neck',
+    'L_Collar': 'Spine3', 'R_Collar': 'Spine3',
+    'L_Shoulder': 'L_Collar', 'R_Shoulder': 'R_Collar',
+    'L_Elbow': 'L_Shoulder', 'R_Elbow': 'R_Shoulder',
+    'L_Wrist': 'L_Elbow', 'R_Wrist': 'R_Elbow',
+    'L_Hand': 'L_Wrist', 'R_Hand': 'R_Wrist',
+}
+
+
+def _chain_for(name: str) -> str:
+    if name in LEG_JOINT_NAMES:
+        return 'leg'
+    if name in ARM_JOINT_NAMES:
+        return 'arm'
+    if name in HEAD_JOINT_NAMES:
+        return 'head'
+    return 'torso'
+
+
+def _bone_pairs(cfg: dict, chains_allowed=('arm',)):
+    """Return ``[(child_kp_idx, parent_kp_idx, chain)]`` for within-chain bones.
+
+    Only bones whose endpoints are *both* in the configured keypoint list
+    (joint_matches + extend_config), *both* lie in the same scale-chain,
+    and whose chain is in ``chains_allowed`` qualify.
+
+    Default is arm-only because that is the sole chain whose scale the
+    keypoint loss cannot solve (T-pose vs URDF-zero-pose put the arms in
+    opposite directions, so arm kp weights are zeroed). Including leg /
+    torso bones here regresses those chains -- the kp_loss already gets
+    them right and the bone term pulls ``torso_scale`` to a value that
+    mis-locates Spine / Head keypoints in 3D.
+    """
+    names = [p[0] for p in cfg['joint_matches']]
+    for e in (cfg.get('extend_config') or []):
+        names.append(e['smpl_match'])
+    name_to_idx = {n: i for i, n in enumerate(names)}
+
+    bones = []
+    for child, parent in SMPL_PARENT_MAP.items():
+        if child not in name_to_idx or parent not in name_to_idx:
+            continue
+        c_chain = _chain_for(child)
+        p_chain = _chain_for(parent)
+        if c_chain != p_chain:
+            continue
+        if c_chain not in chains_allowed:
+            continue
+        bones.append((name_to_idx[child], name_to_idx[parent], c_chain))
+    return bones
 
 
 def _load_config(path: Path) -> dict:
@@ -186,10 +250,12 @@ def fit_shape(
     betas = torch.zeros(1, num_betas, device=device, requires_grad=True)
     log_scale_leg = torch.zeros(1, device=device, requires_grad=True)
     log_scale_torso = torch.zeros(1, device=device, requires_grad=True)
-    # arm_scale is held at 1.0: SMPL and B1 arm lengths are close and the
-    # T-pose vs arms-down mismatch prevents a meaningful arm-scale solve
-    # from keypoints alone (see ``_keypoint_weights`` for why arm weights
-    # are zeroed in shape fit).
+    # log_scale_arm is now a free variable, driven by the bone-length loss
+    # below. The keypoint loss still zeros arm keypoints (see
+    # ``_keypoint_weights``) because T-pose vs URDF-zero arm positions
+    # contradict each other -- letting kp_loss see arms collapses arm_scale.
+    # Bone length is pose-invariant and provides a clean arm_scale signal.
+    log_scale_arm = torch.zeros(1, device=device, requires_grad=True)
 
     # Per-joint mask so (J,) scaling is a cheap indexing op.
     leg_mask_cpu = torch.tensor(
@@ -206,8 +272,22 @@ def fit_shape(
     iters = int(cfg['optimizer']['shape_fit']['iters'])
     lr = float(cfg['optimizer']['shape_fit']['lr'])
     opt = torch.optim.Adam(
-        [betas, log_scale_leg, log_scale_torso], lr=lr,
+        [betas, log_scale_leg, log_scale_torso, log_scale_arm], lr=lr,
     )
+
+    # Pre-compute within-chain bone pairs and the robot's URDF zero-pose
+    # bone lengths. These are constants across the optimization.
+    bones = _bone_pairs(cfg)
+    if bones:
+        bone_child_idx = torch.tensor([b[0] for b in bones],
+                                      dtype=torch.long, device=device)
+        bone_parent_idx = torch.tensor([b[1] for b in bones],
+                                       dtype=torch.long, device=device)
+        robot_bone_len = (
+            target_kp.index_select(0, bone_child_idx)
+            - target_kp.index_select(0, bone_parent_idx)
+        ).norm(dim=-1)                                              # (N_bones,)
+    w_bone = float(cfg['optimizer']['shape_fit'].get('w_bone_length', 1.0))
 
     # Canonical SMPL is Y-up; AMASS clips apply a Y-up -> Z-up rotation inside
     # root_orient. To keep shape fit and motion fit in the same world frame,
@@ -239,7 +319,7 @@ def fit_shape(
         rotated = R.quat_rotate_vec(q_rep, anchored)
         scale_leg = torch.exp(log_scale_leg)
         scale_torso = torch.exp(log_scale_torso)
-        scale_arm = torch.ones((), device=device)   # held constant
+        scale_arm = torch.exp(log_scale_arm)
         s_leg_j = scale_leg.expand(J)
         s_arm_j = scale_arm.expand(J)
         s_torso_j = scale_torso.expand(J)
@@ -250,20 +330,37 @@ def fit_shape(
         scaled = rotated * per_joint_scale.view(1, J, 1)
         pred = scaled[0].index_select(0, smpl_idx)                 # (K, 3)
         kp_loss = (weights * (pred - target_kp).pow(2)).mean()
+
+        # Bone-length residual: for each within-chain (child, parent) bone,
+        # the scaled-SMPL bone length should equal the URDF bone length.
+        # Since both endpoints share a chain, their scaled positions both
+        # carry the same chain scale -- so ||scaled_child - scaled_parent||
+        # = chain_scale * ||canonical_child - canonical_parent||, which is
+        # exactly what we want to match to the URDF target.
+        if bones:
+            smpl_bone_len = (
+                pred.index_select(0, bone_child_idx)
+                - pred.index_select(0, bone_parent_idx)
+            ).norm(dim=-1)
+            bone_loss = (smpl_bone_len - robot_bone_len).pow(2).mean()
+        else:
+            bone_loss = torch.zeros((), device=device)
+
         # Beta regularizer keeps the shape realistic (SMPL betas are usually
         # within +-3). Without this the optimizer exploits the shape space
         # with +-50 betas that produce degenerate meshes.
         beta_reg = 0.002 * betas.pow(2).mean()
-        loss = kp_loss + beta_reg
+        loss = kp_loss + w_bone * bone_loss + beta_reg
         loss.backward()
         opt.step()
         if it % 100 == 0:
             pbar.set_postfix(loss=float(loss.item()),
                              s_leg=float(scale_leg.item()),
+                             s_arm=float(scale_arm.item()),
                              s_tor=float(scale_torso.item()))
 
     leg_scale_v = float(torch.exp(log_scale_leg).detach().cpu().item())
-    arm_scale_v = 1.0   # held constant; see notes above
+    arm_scale_v = float(torch.exp(log_scale_arm).detach().cpu().item())
     torso_scale_v = float(torch.exp(log_scale_torso).detach().cpu().item())
     # upper_scale kept for back-compat as mean of arm/torso.
     upper_scale_v = 0.5 * (arm_scale_v + torso_scale_v)

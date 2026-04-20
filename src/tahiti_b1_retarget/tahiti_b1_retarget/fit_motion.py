@@ -1,4 +1,4 @@
-"""Per-clip gradient IK that turns an AMASS sequence into Tahiti trajectories.
+"""Per-clip gradient IK that turns AMASS sequences into Tahiti trajectories.
 
 Stage 4 of the pipeline. For every AMASS `.npz` clip:
 
@@ -12,16 +12,18 @@ Stage 4 of the pipeline. For every AMASS `.npz` clip:
        - root-orientation regularizer (SMPL root quat -> Tahiti root quat).
   5. Serialize `{dof_pos, root_trans, root_rot, keypoint_pos, fps}` to pickle.
 
-All tensors live on a single device (CPU or CUDA). Each clip is
-optimized as a (T, *) tensor so temporal smoothness losses are just
-finite-diff tensors -- no per-frame Python loops inside the inner loop.
+When ``--batch-clips N > 1``, N clips are padded to the longest length in
+the group and the IK loop runs once over a (N, T_max, *) tensor with a
+frame-validity mask zeroing the padding out of every loss term. This
+amortizes Python / kernel-launch overhead across clips and is what gives
+the >1x speedup over the per-clip path on GPU.
 """
 from __future__ import annotations
 
 import argparse
 import pickle
 from pathlib import Path
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -62,7 +64,7 @@ def _keypoint_spec(cfg: dict):
     """Return (smpl_indices, link_names, local_offsets, weights).
 
     joint_matches entries may be [smpl, link, weight] or
-    [smpl, link, weight, [ox, oy, oz]] — the optional 4th element is a
+    [smpl, link, weight, [ox, oy, oz]] -- the optional 4th element is a
     local offset in the link frame that places the keypoint at the
     SMPL joint's anatomical position (URDF link origins rarely sit at
     the anatomical joint centre).
@@ -98,54 +100,6 @@ def _axis_angle_to_quat_np(aa: np.ndarray) -> np.ndarray:
     return np.concatenate([w, axis * s], axis=-1).astype(np.float32)
 
 
-# ---------------------------------------------------------------- smpl fwd
-def _smpl_joint_trajectory(
-    smpl_model,
-    clip: AmassClip,
-    betas: torch.Tensor,           # (num_betas,)
-    leg_scale: float,
-    arm_scale: float,
-    torso_scale: float,
-    device,
-    chunk: int = 256,
-) -> torch.Tensor:
-    """Return SMPL body joint positions for every frame (T, J, 3).
-
-    Applies per-chain scaling around the SMPL pelvis: leg-chain joints
-    are scaled by ``leg_scale``, arm-chain joints by ``arm_scale``,
-    torso/neck/head by ``torso_scale``. Without a separate arm scale,
-    a single "upper" scale averages arm and torso requirements and ends
-    up so small (~0.66) that arm-chain keypoints collapse to within the
-    robot's shoulder reach, locking the IK at joint limits.
-    """
-    T = clip.pose_body.shape[0]
-    out = []
-    for s in range(0, T, chunk):
-        e = min(T, s + chunk)
-        go = torch.from_numpy(clip.root_orient[s:e]).float().to(device)
-        bp = torch.from_numpy(clip.pose_body[s:e]).float().to(device)
-        tr = torch.from_numpy(clip.trans[s:e]).float().to(device)
-        bt = betas.unsqueeze(0).expand(e - s, -1).to(device)
-        j = smpl_joints_from_params(smpl_model, bt, go, bp, tr)   # (b, J, 3)
-        out.append(j.detach())
-    joints = torch.cat(out, dim=0)                                # (T, J, 3)
-    J = joints.shape[1]
-    names = SMPL_JOINT_NAMES[:J]
-    leg_mask = torch.tensor([n in LEG_JOINT_NAMES for n in names],
-                            dtype=torch.bool, device=device)
-    arm_mask = torch.tensor([n in ARM_JOINT_NAMES for n in names],
-                            dtype=torch.bool, device=device)
-    s_leg = torch.tensor(leg_scale, device=device)
-    s_arm = torch.tensor(arm_scale, device=device)
-    s_tor = torch.tensor(torso_scale, device=device)
-    per_joint_scale = torch.where(
-        leg_mask, s_leg,
-        torch.where(arm_mask, s_arm, s_tor),
-    ).view(1, J, 1)
-    pelvis = joints[:, 0:1, :]
-    return pelvis + (joints - pelvis) * per_joint_scale
-
-
 def _global_rot_quat(cfg: dict, device, dtype) -> torch.Tensor:
     """Return the SMPL->Tahiti global rotation as a (1, 4) quaternion."""
     if 'global_rot_rpy' in cfg:
@@ -166,45 +120,156 @@ def _rotate_joints(joints: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     return R.quat_rotate_vec(q_rep, joints)
 
 
+# ---------------------------------------------------------------- smpl fwd
+def _smpl_joints_for_batch(
+    smpl_model,
+    clips: List[AmassClip],
+    betas: torch.Tensor,           # (num_betas,)
+    leg_scale: float,
+    arm_scale: float,
+    torso_scale: float,
+    device,
+    chunk: int = 1024,
+) -> Tuple[torch.Tensor, torch.Tensor, List[int]]:
+    """Run SMPL forward over the concatenated frames of every clip in the batch.
+
+    Returns ``(joints_cat, root_quat_cat, frame_counts)`` where:
+      - ``joints_cat``: ``(sum_T, J, 3)`` per-chain-scaled joint positions.
+      - ``root_quat_cat``: ``(sum_T, 4)`` SMPL root-orient as wxyz quaternion.
+      - ``frame_counts``: per-clip frame counts; sum equals ``sum_T``.
+
+    Concatenating all clips lets the SMPL forward run as one batched
+    operation (chunked by ``chunk`` frames for memory) instead of one
+    forward per clip with separate H->D copies.
+    """
+    counts = [c.pose_body.shape[0] for c in clips]
+    go_cat = np.concatenate([c.root_orient for c in clips], axis=0)
+    bp_cat = np.concatenate([c.pose_body for c in clips], axis=0)
+    tr_cat = np.concatenate([c.trans for c in clips], axis=0)
+
+    go = torch.from_numpy(go_cat).float().to(device, non_blocking=True)
+    bp = torch.from_numpy(bp_cat).float().to(device, non_blocking=True)
+    tr = torch.from_numpy(tr_cat).float().to(device, non_blocking=True)
+    betas_dev = betas.to(device, non_blocking=True)
+
+    T_total = go.shape[0]
+    out = []
+    for s in range(0, T_total, chunk):
+        e = min(T_total, s + chunk)
+        bt = betas_dev.unsqueeze(0).expand(e - s, -1)
+        j = smpl_joints_from_params(smpl_model, bt, go[s:e], bp[s:e], tr[s:e])
+        out.append(j.detach())
+    joints = torch.cat(out, dim=0)                                 # (sum_T, J, 3)
+
+    # Per-chain scaling around the SMPL pelvis, so leg/arm/torso each get
+    # their own length scale (a single global scale collapses one chain to
+    # match the other two).
+    J = joints.shape[1]
+    names = SMPL_JOINT_NAMES[:J]
+    leg_mask = torch.tensor([n in LEG_JOINT_NAMES for n in names],
+                            dtype=torch.bool, device=device)
+    arm_mask = torch.tensor([n in ARM_JOINT_NAMES for n in names],
+                            dtype=torch.bool, device=device)
+    s_leg = torch.tensor(leg_scale, device=device)
+    s_arm = torch.tensor(arm_scale, device=device)
+    s_tor = torch.tensor(torso_scale, device=device)
+    per_joint_scale = torch.where(
+        leg_mask, s_leg,
+        torch.where(arm_mask, s_arm, s_tor),
+    ).view(1, J, 1)
+    pelvis = joints[:, 0:1, :]
+    joints = pelvis + (joints - pelvis) * per_joint_scale          # (sum_T, J, 3)
+
+    # SMPL root-orient -> wxyz quaternion (still on host, converted in numpy
+    # then uploaded once -- the per-frame trig is cheap on CPU and avoids
+    # writing a torch axis_angle helper that would re-do this work).
+    root_q = torch.from_numpy(_axis_angle_to_quat_np(go_cat)).to(
+        device, non_blocking=True,
+    )                                                              # (sum_T, 4)
+
+    return joints, root_q, counts
+
+
+# --------------------------------------------------------------- pad+stack
+def _pad_and_stack(
+    kp_cat: torch.Tensor,           # (sum_T, K, 3)
+    root_q_cat: torch.Tensor,       # (sum_T, 4)
+    counts: List[int],
+    device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split concatenated per-frame tensors back into a (N, T_max, *) batch.
+
+    Padded slots are zero (kp) or identity quaternion (root_q); the
+    returned mask is True only where the clip actually has data.
+    """
+    N = len(counts)
+    T_max = max(counts) if counts else 0
+    K = kp_cat.shape[1]
+
+    kp_pad = torch.zeros(N, T_max, K, 3, device=device, dtype=kp_cat.dtype)
+    rq_pad = R.identity_quat((N, T_max), device=device, dtype=root_q_cat.dtype)
+    mask = torch.zeros(N, T_max, dtype=torch.bool, device=device)
+
+    offset = 0
+    for i, T_i in enumerate(counts):
+        kp_pad[i, :T_i] = kp_cat[offset:offset + T_i]
+        rq_pad[i, :T_i] = root_q_cat[offset:offset + T_i]
+        mask[i, :T_i] = True
+        offset += T_i
+
+    return kp_pad, rq_pad, mask
+
+
 # ---------------------------------------------------------------- IK solver
-def _solve_clip_ik(
+def _solve_batch_ik(
     fk: TahitiFK,
-    smpl_kp_target: torch.Tensor,   # (T, K, 3)
+    smpl_kp_target: torch.Tensor,   # (N, T_max, K, 3)
+    valid_mask: torch.Tensor,       # (N, T_max) bool
     link_names: List[str],
     local_offsets: torch.Tensor,    # (K, 3)
     kp_weights: torch.Tensor,       # (K,)
-    smpl_root_quat: torch.Tensor,   # (T, 4)  -- SMPL body->world
+    smpl_root_quat: torch.Tensor,   # (N, T_max, 4)  -- SMPL body->world
     cfg: dict,
     device,
-) -> Dict[str, torch.Tensor]:
-    import torch  # noqa (readability)
-    T = smpl_kp_target.shape[0]
+) -> List[Dict[str, torch.Tensor]]:
+    """Joint Adam IK over N clips padded to T_max.
+
+    Padded frames are zeroed out of every loss via ``valid_mask`` so they
+    don't pull the optimizer; they still occupy GPU memory but contribute
+    no gradient. Loss magnitudes are normalized by valid-element count, so
+    a batched run with N=1 reproduces the per-clip loss to machine precision.
+    """
+    N, T_max, K, _ = smpl_kp_target.shape
+    num_dof = fk.num_dof
+    dtype = smpl_kp_target.dtype
 
     # ---- init ----
-    # Root position = SMPL pelvis (first keypoint) projected directly.
-    root_pos = smpl_kp_target[:, 0, :].clone().detach().requires_grad_(True)
+    # Root position = SMPL pelvis (first keypoint) projected directly. At
+    # padded slots this is just zero, which the mask discards.
+    root_pos = smpl_kp_target[:, :, 0, :].clone().detach().requires_grad_(True)
+
     # Root quat init: smpl_root_q composed with Tahiti<->SMPL body-frame offset.
-    # This places the robot upright with the correct face direction so IK only
+    # Places the robot upright with the correct face direction so IK only
     # has to track per-frame limb motion, not learn the handedness mapping.
     body_offset = torch.tensor(
         cfg.get('body_frame_offset_quat', [1.0, 0.0, 0.0, 0.0]),
-        dtype=smpl_kp_target.dtype, device=device,
+        dtype=dtype, device=device,
     )
-    T_frames = smpl_kp_target.shape[0]
-    q_off_bcast = body_offset.unsqueeze(0).expand(T_frames, -1)
+    q_off_bcast = body_offset.view(1, 1, 4).expand(N, T_max, 4)
     root_quat_init = R.quat_mul(R.quat_normalize(smpl_root_quat), q_off_bcast)
     root_quat_init = R.quat_normalize(root_quat_init).detach()
     root_quat = root_quat_init.clone().requires_grad_(True)
-    root_quat_init_detached = root_quat_init   # alias used by loss
+
     # Joint angles start at zero (straight stance), clamped into [lo, hi].
     # Mid-range init produced a catastrophic default pose on Tahiti B1
-    # (hip_roll mid ~= +/-1.35 rad, knee mid ~= +0.96 rad, elbow mid
-    # ~= +1.18 rad, etc.), which the smoothness regularizers then
-    # locked in -- that's the "old-man crouch" symptom.
+    # (hip_roll mid ~= +/-1.35 rad, knee mid ~= +0.96 rad, etc.), which the
+    # smoothness regularizers then locked in -- the "old-man crouch" symptom.
     lo = fk.joint_limits[:, 0]
     hi = fk.joint_limits[:, 1]
     zero_clamped = torch.maximum(torch.minimum(torch.zeros_like(lo), hi), lo)
-    q = zero_clamped.detach().clone().to(device).unsqueeze(0).expand(T, -1).clone().requires_grad_(True)
+    q = (zero_clamped.detach().clone().to(device)
+         .view(1, 1, num_dof).expand(N, T_max, num_dof).clone()
+         .requires_grad_(True))
 
     opt_cfg = cfg['optimizer']['motion_fit']
     iters = int(opt_cfg['iters'])
@@ -214,47 +279,73 @@ def _solve_clip_ik(
     w_acc = float(opt_cfg['w_smooth_accel'])
     w_lim = float(opt_cfg['w_joint_limit'])
     w_root = float(opt_cfg['w_root_orient'])
-    # Pulls DOFs toward zero when keypoints are ambiguous -- prevents
-    # the IK from drifting into bent-knee / twisted-waist poses that
-    # still satisfy the loss.
+    # Pulls DOFs toward zero when keypoints are ambiguous -- prevents the IK
+    # from drifting into bent-knee / twisted-waist poses that still satisfy
+    # the kp loss.
     w_neutral = float(opt_cfg.get('w_neutral', 0.0))
 
     optim = torch.optim.Adam([root_pos, root_quat, q], lr=lr)
-    kp_w = kp_weights.to(device).view(1, -1, 1)
+    kp_w = kp_weights.to(device).view(1, 1, -1, 1)                  # broadcasts (N,T,K,3)
     offs = local_offsets.to(device)
 
-    for it in range(iters):
+    # Mask reshapes. ``m`` is float for math; finite-diff masks (m_vel, m_acc)
+    # require both/three frames in the window to be valid so a clip-internal
+    # boundary doesn't leak garbage from an adjacent clip... but here we
+    # never put two clips on the same row, so the only boundaries are
+    # valid->padding within a single clip's row -- still handled correctly.
+    m = valid_mask.to(dtype)                                        # (N, T_max)
+    m_per = m.unsqueeze(-1)                                         # (N, T_max, 1)
+    sum_m = m.sum().clamp(min=1.0)                                  # scalar
+    if T_max > 1:
+        m_vel = (m[:, 1:] * m[:, :-1]).unsqueeze(-1)               # (N, T_max-1, 1)
+        sum_m_vel = m_vel.sum().clamp(min=1.0)
+    if T_max > 2:
+        m_acc = (m[:, 2:] * m[:, 1:-1] * m[:, :-2]).unsqueeze(-1)  # (N, T_max-2, 1)
+        sum_m_acc = m_acc.sum().clamp(min=1.0)
+
+    NT = N * T_max
+
+    for _ in range(iters):
         optim.zero_grad()
         rq = R.quat_normalize(root_quat)
-        link_pos, link_quat = fk(root_pos, rq, q)
-        kp_pred = fk.keypoint_positions(link_pos, link_quat, link_names, offs)  # (T, K, 3)
+        # Flatten batch+time for FK; FK only cares about its outermost dim.
+        link_pos, link_quat = fk(
+            root_pos.view(NT, 3), rq.view(NT, 4), q.view(NT, num_dof),
+        )
+        kp_pred = fk.keypoint_positions(
+            link_pos, link_quat, link_names, offs,
+        ).view(N, T_max, K, 3)
 
-        loss_kp = (kp_w * (kp_pred - smpl_kp_target).pow(2)).mean()
+        # Keypoint loss: sum-then-divide form so masking gives the same
+        # magnitude as the unmasked .mean() when every frame is valid.
+        # Denominator is total valid elements across the full tensor.
+        kp_diff_sq = (kp_pred - smpl_kp_target).pow(2)              # (N, T_max, K, 3)
+        loss_kp = (m.view(N, T_max, 1, 1) * kp_w * kp_diff_sq).sum() / (sum_m * K * 3)
 
-        if T > 1:
-            vel = q[1:] - q[:-1]
-            loss_vel = vel.pow(2).mean()
+        if T_max > 1:
+            vel = q[:, 1:] - q[:, :-1]                              # (N, T_max-1, num_dof)
+            loss_vel = (m_vel * vel.pow(2)).sum() / (sum_m_vel * num_dof)
         else:
-            loss_vel = torch.zeros((), device=device)
-        if T > 2:
-            acc = q[2:] - 2.0 * q[1:-1] + q[:-2]
-            loss_acc = acc.pow(2).mean()
+            loss_vel = torch.zeros((), device=device, dtype=dtype)
+
+        if T_max > 2:
+            acc = q[:, 2:] - 2.0 * q[:, 1:-1] + q[:, :-2]
+            loss_acc = (m_acc * acc.pow(2)).sum() / (sum_m_acc * num_dof)
         else:
-            loss_acc = torch.zeros((), device=device)
+            loss_acc = torch.zeros((), device=device, dtype=dtype)
 
         # Soft joint limit: quadratic penalty outside [lo, hi].
-        viol_lo = torch.clamp(lo.unsqueeze(0) - q, min=0.0)
-        viol_hi = torch.clamp(q - hi.unsqueeze(0), min=0.0)
-        loss_limit = (viol_lo.pow(2) + viol_hi.pow(2)).mean()
+        viol_lo = torch.clamp(lo.view(1, 1, -1) - q, min=0.0)
+        viol_hi = torch.clamp(q - hi.view(1, 1, -1), min=0.0)
+        loss_limit = (m_per * (viol_lo.pow(2) + viol_hi.pow(2))).sum() / (sum_m * num_dof)
 
         # Anchor root_quat near the SMPL-derived init. Without this the IK
-        # exploits root rotation to satisfy keypoints (tilts the whole
-        # body forward 20-40 deg) rather than using joint rotations.
-        # Cosine distance: 0 when parallel, 1 when perpendicular.
-        dot = (rq * root_quat_init_detached).sum(dim=-1)
-        loss_root = (1.0 - dot.abs()).mean()
+        # exploits root rotation to satisfy keypoints (tilts the whole body
+        # forward 20-40 deg) rather than using joint rotations.
+        dot = (rq * root_quat_init).sum(dim=-1)                     # (N, T_max)
+        loss_root = (m * (1.0 - dot.abs())).sum() / sum_m
 
-        loss_neutral = q.pow(2).mean()
+        loss_neutral = (m_per * q.pow(2)).sum() / (sum_m * num_dof)
 
         loss = (w_kp * loss_kp + w_vel * loss_vel + w_acc * loss_acc
                 + w_lim * loss_limit + w_root * loss_root
@@ -264,17 +355,32 @@ def _solve_clip_ik(
 
     with torch.no_grad():
         rq = R.quat_normalize(root_quat)
-        link_pos, link_quat = fk(root_pos, rq, q)
-        kp_pred = fk.keypoint_positions(link_pos, link_quat, link_names, offs)
-        q_clamped = torch.maximum(torch.minimum(q, hi.unsqueeze(0)), lo.unsqueeze(0))
+        link_pos, link_quat = fk(
+            root_pos.view(NT, 3), rq.view(NT, 4), q.view(NT, num_dof),
+        )
+        kp_pred = fk.keypoint_positions(
+            link_pos, link_quat, link_names, offs,
+        ).view(N, T_max, K, 3)
+        q_clamped = torch.maximum(
+            torch.minimum(q, hi.view(1, 1, -1)), lo.view(1, 1, -1),
+        )
 
-    return {
-        'dof_pos': q_clamped.detach().cpu(),
-        'root_trans': root_pos.detach().cpu(),
-        'root_rot': rq.detach().cpu(),
-        'keypoint_pos': kp_pred.detach().cpu(),
-        'final_kp_err': float((kp_pred - smpl_kp_target).pow(2).mean().sqrt().item()),
-    }
+    # Split the padded result back into one dict per clip, dropping padded
+    # tail frames. Per-clip RMSE is computed on valid frames only.
+    counts = valid_mask.sum(dim=1).tolist()
+    results: List[Dict[str, torch.Tensor]] = []
+    for i, T_i in enumerate(counts):
+        T_i = int(T_i)
+        kp_i = kp_pred[i, :T_i]
+        tgt_i = smpl_kp_target[i, :T_i]
+        results.append({
+            'dof_pos': q_clamped[i, :T_i].detach(),
+            'root_trans': root_pos[i, :T_i].detach(),
+            'root_rot': rq[i, :T_i].detach(),
+            'keypoint_pos': kp_i.detach(),
+            'final_kp_err': (kp_i - tgt_i).pow(2).mean().sqrt().detach(),
+        })
+    return results
 
 
 # -------------------------------------------------------------------- main
@@ -286,6 +392,7 @@ def fit_motion(
     clip_paths: Sequence[Path],
     out_path: Path,
     device_str: str = 'cpu',
+    batch_clips: int = 1,
 ) -> None:
     device = torch.device(device_str)
     cfg = _load_config(config_path)
@@ -314,44 +421,76 @@ def fit_motion(
     g_q = _global_rot_quat(cfg, device, torch.float32)  # (1, 4)
 
     results: Dict[str, Dict] = {}
-    for clip_path in tqdm(clip_paths, desc='clips'):
-        try:
-            clip = load_amass_npz(clip_path)
-        except Exception as exc:
-            tqdm.write(f'skip {clip_path}: {exc}')
+    pbar = tqdm(total=len(clip_paths), desc='clips')
+    cursor = 0
+    while cursor < len(clip_paths):
+        # Collect up to ``batch_clips`` successfully loaded+resampled clips.
+        # Bad clips are skipped with a warning; we keep advancing the cursor
+        # until we either fill the batch or hit the end of the list.
+        batch_paths: List[Path] = []
+        batch_clips_loaded: List[AmassClip] = []
+        while cursor < len(clip_paths) and len(batch_clips_loaded) < batch_clips:
+            cp = clip_paths[cursor]
+            cursor += 1
+            try:
+                clip = load_amass_npz(cp)
+            except Exception as exc:
+                tqdm.write(f'skip {cp}: {exc}')
+                pbar.update(1)
+                continue
+            keep = resample_indices(clip.fps, target_fps, clip.pose_body.shape[0])
+            clip.pose_body = clip.pose_body[keep]
+            clip.root_orient = clip.root_orient[keep]
+            clip.trans = clip.trans[keep]
+            batch_paths.append(cp)
+            batch_clips_loaded.append(clip)
+
+        if not batch_clips_loaded:
             continue
 
-        # Resample to target fps.
-        keep = resample_indices(clip.fps, target_fps, clip.pose_body.shape[0])
-        clip.pose_body = clip.pose_body[keep]
-        clip.root_orient = clip.root_orient[keep]
-        clip.trans = clip.trans[keep]
-
-        # SMPL FK -> joint positions (T, J, 3). Per-chain scaled to match robot.
-        joints = _smpl_joint_trajectory(smpl_model, clip, betas,
-                                        leg_scale, arm_scale, torso_scale,
-                                        device)
-        joints = _rotate_joints(joints, g_q)
-
-        kp_target = joints.index_select(1, smpl_idx).contiguous()  # (T, K, 3)
-
-        # SMPL root quat rotated to Tahiti frame.
-        smpl_root_q = torch.from_numpy(_axis_angle_to_quat_np(clip.root_orient)).to(device)
-        smpl_root_q = R.quat_mul(g_q.expand_as(smpl_root_q), smpl_root_q)
-
-        out = _solve_clip_ik(
-            fk, kp_target, link_names, offsets, weights,
-            smpl_root_q, cfg, device,
+        joints_cat, root_q_cat, counts = _smpl_joints_for_batch(
+            smpl_model, batch_clips_loaded, betas,
+            leg_scale, arm_scale, torso_scale, device,
         )
-        out['fps'] = out_fps
-        out['source'] = str(clip_path)
-        results[clip.name] = {k: (v.numpy() if hasattr(v, 'numpy') else v)
-                              for k, v in out.items()}
+        joints_cat = _rotate_joints(joints_cat, g_q)
+        root_q_cat = R.quat_mul(g_q.expand_as(root_q_cat), root_q_cat)
+        kp_cat = joints_cat.index_select(1, smpl_idx).contiguous()  # (sum_T, K, 3)
+
+        kp_pad, rq_pad, mask = _pad_and_stack(kp_cat, root_q_cat, counts, device)
+
+        batch_results = _solve_batch_ik(
+            fk, kp_pad, mask, link_names, offsets, weights,
+            rq_pad, cfg, device,
+        )
+        for cp, clip, res in zip(batch_paths, batch_clips_loaded, batch_results):
+            res['fps'] = out_fps
+            res['source'] = str(cp)
+            results[clip.name] = res
+        pbar.update(len(batch_clips_loaded))
+    pbar.close()
+
+    # Single drain to host: convert every device tensor to numpy in one
+    # pass, after every clip has finished optimization. Keeping device
+    # tensors in the inner loop lets each batch start its SMPL forward
+    # without waiting on the previous batch's host-side serialization.
+    serialized: Dict[str, Dict] = {}
+    for name, out in results.items():
+        item = {}
+        for k, v in out.items():
+            if torch.is_tensor(v):
+                v_cpu = v.detach().cpu()
+                if v_cpu.ndim == 0:
+                    item[k] = float(v_cpu.item())
+                else:
+                    item[k] = v_cpu.numpy()
+            else:
+                item[k] = v
+        serialized[name] = item
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, 'wb') as f:
-        pickle.dump(results, f)
-    print(f'Wrote retargeted motions: {out_path}  ({len(results)} clips)')
+        pickle.dump(serialized, f)
+    print(f'Wrote retargeted motions: {out_path}  ({len(serialized)} clips)')
 
 
 def main() -> None:
@@ -362,12 +501,17 @@ def main() -> None:
     ap.add_argument('--smpl-model-dir', required=True, type=Path)
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--device', default='cpu')
+    ap.add_argument('--batch-clips', type=int, default=1,
+                    help='Number of clips solved jointly per Adam batch '
+                         '(pads to T_max). Larger = better GPU utilisation '
+                         'at the cost of more memory.')
     ap.add_argument('clips', nargs='+', type=Path,
                     help='AMASS .npz files (or glob expanded by shell)')
     args = ap.parse_args()
 
     fit_motion(args.urdf, args.config, args.shape_fit,
-               args.smpl_model_dir, args.clips, args.out, args.device)
+               args.smpl_model_dir, args.clips, args.out, args.device,
+               batch_clips=args.batch_clips)
 
 
 if __name__ == '__main__':

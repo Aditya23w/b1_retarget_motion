@@ -271,6 +271,42 @@ optimizer:
 
 ## 7. Usage
 
+### 7.0 Data layout — `src/data/`
+
+All inputs and outputs now live under `src/data/` so the workspace is
+self-contained:
+
+```
+src/data/
+├── smpl/                 # vanilla SMPL body models
+│   ├── SMPL_NEUTRAL.pkl  # ← default; matches smpl_model: smpl in the yaml
+│   ├── SMPL_MALE.pkl
+│   └── SMPL_FEMALE.pkl
+├── AMASS/
+│   └── AMASS_Complete/   # AMASS stageii .npz clips (by sub-dataset)
+│       └── SFU/0008/0008_Walking001_stageii.npz   # validation clip
+├── ACCAD/                # raw .c3d mocap (NOT directly consumable — needs
+│                         # AMASS .npz conversion before use with the pipeline)
+└── tahiti_b1/            # pipeline outputs (shape pickle, motion pickles)
+```
+
+Current state (smoke-tested 2026-04-18):
+
+- `src/data/smpl/*.pkl` — load cleanly under the `omnih2o` conda env.
+- `src/data/AMASS/AMASS_Complete/SFU/0008/0008_Walking001_stageii.npz` —
+  loads as `pose_body (3225,63)`, 120 Hz, as expected.
+- `src/data/AMASS/AMASS_Complete/` currently contains only the `SFU`
+  subset. Other AMASS sub-datasets must be downloaded/extracted here
+  before a full pass.
+- `src/data/tahiti_b1/shape_optimized_v1.pkl` — legacy tuple format
+  with betas outside the realistic SMPL manifold. **Incompatible**
+  with the current `fit_motion.py --shape-fit` (which expects a dict).
+  Regenerate via step 1 below.
+- `src/data/tahiti_b1/amass_all.pkl` — empty placeholder; overwritten
+  by step 2.
+
+### 7.1 Commands
+
 Conda environment `omnih2o` already has all deps (torch, smplx,
 mujoco, chumpy, numpy, yaml, tqdm).
 
@@ -280,38 +316,52 @@ cd /home/aditya/b1_ros2_ws
 export PYTHONPATH=$PWD/src/tahiti_b1_retarget:$PYTHONPATH
 export URDF=$PWD/src/tahiti_b1_description/urdf/tahiti_b1.urdf
 export CFG=$PWD/src/tahiti_b1_retarget/configs/tahiti_keypoints.yaml
-export SMPL=/home/aditya/Projects/human2humanoid/data/smpl
-export AMASS=/home/aditya/Projects/human2humanoid/data/AMASS/AMASS_Complete
+export SMPL=$PWD/src/data/smpl
+export AMASS=$PWD/src/data/AMASS/AMASS_Complete
 export MJCF=$PWD/src/tahiti_b1_retarget/assets/tahiti_b1.xml
-mkdir -p out
+export OUT=$PWD/src/data/tahiti_b1
+mkdir -p "$OUT"
 
 # one-time MJCF build (already done for this checkout)
 python -m tahiti_b1_retarget.urdf_to_mjcf --urdf "$URDF" \
   --meshes "$PWD/src/tahiti_b1_description/meshes" --out "$MJCF"
 
-# 1. shape fit
+# 1. shape fit  → writes $OUT/shape_tahiti.pkl (dict schema)
 python -m tahiti_b1_retarget.fit_shape --urdf "$URDF" --config "$CFG" \
-  --smpl-model-dir "$SMPL" --gender neutral --out out/shape_tahiti.pkl
+  --smpl-model-dir "$SMPL" --gender neutral --out "$OUT"/shape_tahiti.pkl
 
-# 2. motion fit (single clip or glob)
+# 2. motion fit (single clip or glob under $AMASS)
+# --batch-clips N solves N clips jointly (pads to T_max). On the RTX 5080
+# Laptop, --batch-clips 8 cuts wall time per clip ~6.5x vs --batch-clips 1.
 python -m tahiti_b1_retarget.fit_motion --urdf "$URDF" --config "$CFG" \
-  --shape-fit out/shape_tahiti.pkl --smpl-model-dir "$SMPL" \
-  --out out/amass_raw.pkl --device cpu \
+  --shape-fit "$OUT"/shape_tahiti.pkl --smpl-model-dir "$SMPL" \
+  --out "$OUT"/amass_raw.pkl --device cuda --batch-clips 8 \
   "$AMASS"/SFU/0008/0008_Walking001_stageii.npz
 
 # 3. postprocess
-python -m tahiti_b1_retarget.postprocess --in out/amass_raw.pkl \
-  --out out/amass_tahiti.pkl --config "$CFG" --urdf "$URDF"
+python -m tahiti_b1_retarget.postprocess --in "$OUT"/amass_raw.pkl \
+  --out "$OUT"/amass_tahiti.pkl --config "$CFG" --urdf "$URDF"
 
 # 4. visualize (needs a display)
 python -m tahiti_b1_retarget.viz_mujoco --mjcf "$MJCF" \
-  --motion out/amass_raw.pkl
+  --motion "$OUT"/amass_tahiti.pkl
 ```
 
 Or the single convenience driver:
 ```bash
 scripts/run_pipeline.sh "$SMPL" "$AMASS/SFU/0008/0008_Walking001_stageii.npz"
 ```
+
+## error validation
+
+python -m tahiti_b1_retarget.evaluate \
+    --motion "$OUT/amass_raw.pkl" \
+    --shape-fit "$OUT/shape_tahiti.pkl" \
+    --urdf "$URDF" \
+    --config "$CFG" \
+    --smpl-model-dir "$SMPL" \
+    --device cuda \
+    --report "$OUT/eval.yaml"
 
 ---
 
@@ -355,8 +405,9 @@ zero import dependency on the retargeter.
 ```bash
 conda activate omnih2o
 export PYTHONPATH=$PWD/src/human_motion_viz:$PYTHONPATH
-export SMPL=/home/aditya/Projects/human2humanoid/data/smpl
-export AMASS=/home/aditya/Projects/human2humanoid/data/AMASS/AMASS_Complete
+export SMPL=$PWD/src/data/smpl
+export AMASS=$PWD/src/data/AMASS/AMASS_Complete
+export OUT=$PWD/src/data/tahiti_b1
 
 # Interactive Open3D mesh viewer
 python -m human_motion_viz.cli \
@@ -366,13 +417,13 @@ python -m human_motion_viz.cli \
 # Matplotlib skeleton, save mp4 (headless OK)
 python -m human_motion_viz.cli \
   --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
-  --backend skeleton --save out/human_viz/walk_skeleton.mp4
+  --backend skeleton --save "$OUT"/human_viz/walk_skeleton.mp4
 
 # Render with the shape-fit betas instead of the clip's own betas
 # (apples-to-apples body shape vs. the retargeted robot)
 python -m human_motion_viz.cli \
   --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
-  --backend mesh --betas-from out/shape_tahiti.pkl
+  --backend mesh --betas-from "$OUT"/shape_tahiti.pkl
 ```
 
 CLI flags:
@@ -393,8 +444,11 @@ CLI flags:
 ### 8.4 Verified
 
 - Skeleton backend renders `SFU/0008/0008_Walking001_stageii.npz`
-  (806 frames @ 30 Hz) to `out/human_viz/walk_skeleton.mp4` end-to-end.
+  (806 frames @ 30 Hz) to `$OUT/human_viz/walk_skeleton.mp4` end-to-end.
 - Mesh backend imports cleanly against `open3d 0.19`.
+- Smoke test on new `src/data/` layout (2026-04-18): AMASS clip loads
+  with expected schema (`pose_body (3225, 63)`, 120 Hz); SMPL pickles
+  deserialise under `omnih2o`.
 
 ---
 
@@ -416,7 +470,7 @@ Validation clip: `SFU/0008/0008_Walking001_stageii.npz`
 | Foot z range (R) | 0.02 – 0.23 m |
 | Joint angle span | −1.52 … 2.05 rad (well inside limits) |
 
-Rendered frames in `out/viz2/` confirm a visibly natural walking gait:
+Rendered frames (from the previous `out/viz2/` run) confirm a visibly natural walking gait:
 alternating leg swing, arms at side, upright torso with a mild forward
 lean (consistent with human walking).
 
@@ -441,8 +495,11 @@ lean (consistent with human walking).
 ## 10. Known limitations
 
 - **CPU throughput**: 38 s/clip means a full AMASS pass (≈14 k clips)
-  is 6 days. The code is already device-generic; switching to
-  `--device cuda` should give 10–20× speedup (not yet validated).
+  is 6 days. On RTX 5080 Laptop with `--device cuda --batch-clips 8`
+  the same clip drops to ~1.4 s wall (level-batched FK + multi-clip
+  Adam batching), so a full pass is ~5–6 hours rather than days.
+  Quality is unchanged: per-clip RMSE matches the single-clip path to
+  ~0.07 mm (float-noise level).
 - **Single-pose shape fit**: T-pose vs. A-pose residual is ~14 cm.
   Multi-pose fitting (averaging over several AMASS frames, as PHC
   does) would tighten this.

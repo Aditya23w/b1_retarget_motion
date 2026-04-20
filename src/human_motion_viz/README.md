@@ -16,8 +16,8 @@ Two backends:
 ```bash
 conda activate omnih2o
 export PYTHONPATH=$PWD/src/human_motion_viz:$PYTHONPATH
-export SMPL=/home/aditya/Projects/human2humanoid/data/smpl
-export AMASS=/home/aditya/Projects/human2humanoid/data/AMASS/AMASS_Complete
+export SMPL=$PWD/src/data/smpl
+export AMASS=$PWD/src/data/AMASS/AMASS_Complete
 
 # matplotlib skeleton, live
 python -m human_motion_viz.cli \

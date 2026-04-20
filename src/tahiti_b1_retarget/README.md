@@ -39,8 +39,8 @@ AMASS .npz ──► SMPL-H FK (with fitted betas) ──► keypoint targets
 ```bash
 export URDF=src/tahiti_b1_description/urdf/tahiti_b1.urdf
 export CFG=src/tahiti_b1_retarget/configs/tahiti_keypoints.yaml
-export SMPL=~/smpl_models/smplh
-export OUT=out
+export SMPL=$PWD/src/data/smpl
+export OUT=$PWD/src/data/tahiti_b1
 
 # 1. Shape fit (one-off, ~1 min CPU)
 python -m tahiti_b1_retarget.fit_shape \
