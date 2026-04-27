@@ -1,0 +1,23 @@
+name: omnih2o_gpu
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pytorch
+  - torchvision
+  - pytorch-cuda=12.1
+  - numpy
+  - scipy
+  - pyyaml
+  - tqdm
+  - chumpy
+  - mujoco
+  - pyqt=5
+  - matplotlib
+  - pip:
+      - smplx
+      - open3d

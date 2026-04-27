@@ -494,20 +494,28 @@ def fit_motion(
 
 
 def main() -> None:
+    from .paths import WsPaths
+    ws = WsPaths.try_discover()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--urdf', required=True, type=Path)
-    ap.add_argument('--config', required=True, type=Path)
-    ap.add_argument('--shape-fit', required=True, type=Path)
-    ap.add_argument('--smpl-model-dir', required=True, type=Path)
-    ap.add_argument('--out', required=True, type=Path)
-    ap.add_argument('--device', default='cpu')
-    ap.add_argument('--batch-clips', type=int, default=1,
+    ap.add_argument('--urdf', type=Path, default=ws.urdf if ws else None)
+    ap.add_argument('--config', type=Path, default=ws.config if ws else None)
+    ap.add_argument('--shape-fit', type=Path,
+                    default=ws.shape_pkl if ws else None)
+    ap.add_argument('--smpl-model-dir', type=Path,
+                    default=ws.smpl_dir if ws else None)
+    ap.add_argument('--out', type=Path,
+                    default=(ws.out_dir / 'amass_raw.pkl') if ws else None)
+    ap.add_argument('--device', default='cuda')
+    ap.add_argument('--batch-clips', type=int, default=8,
                     help='Number of clips solved jointly per Adam batch '
                          '(pads to T_max). Larger = better GPU utilisation '
                          'at the cost of more memory.')
     ap.add_argument('clips', nargs='+', type=Path,
                     help='AMASS .npz files (or glob expanded by shell)')
     args = ap.parse_args()
+    for k in ('urdf', 'config', 'shape_fit', 'smpl_model_dir', 'out'):
+        if getattr(args, k) is None:
+            ap.error(f'--{k.replace("_", "-")} is required (workspace not auto-detected)')
 
     fit_motion(args.urdf, args.config, args.shape_fit,
                args.smpl_model_dir, args.clips, args.out, args.device,

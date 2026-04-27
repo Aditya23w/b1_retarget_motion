@@ -236,4 +236,18 @@
       </body>
     </body>
   </worldbody>
+  <actuator>
+  <motor name="left_hip_pitch_actuator"  joint="left_hip_pitch_joint"  gear="1" ctrlrange="-85 85"/>
+  <motor name="right_hip_pitch_actuator" joint="right_hip_pitch_joint" gear="1" ctrlrange="-85 85"/>
+  <motor name="left_hip_roll_actuator"   joint="left_hip_roll_joint"   gear="1" ctrlrange="-85 85"/>
+  <motor name="right_hip_roll_actuator"  joint="right_hip_roll_joint"  gear="1" ctrlrange="-85 85"/>
+  <motor name="left_hip_yaw_actuator"    joint="left_hip_yaw_joint"    gear="1" ctrlrange="-85 85"/>
+  <motor name="right_hip_yaw_actuator"   joint="right_hip_yaw_joint"   gear="1" ctrlrange="-85 85"/>
+  <motor name="left_knee_actuator"       joint="left_knee_joint"       gear="1" ctrlrange="-85 85"/>
+  <motor name="right_knee_actuator"      joint="right_knee_joint"      gear="1" ctrlrange="-85 85"/>
+  <motor name="left_ankle_roll_actuator" joint="left_ankle_roll_joint" gear="1" ctrlrange="-20 20"/>
+  <motor name="right_ankle_roll_actuator" joint="right_ankle_roll_joint" gear="1" ctrlrange="-20 20"/>
+  <motor name="left_ankle_pitch_actuator" joint="left_ankle_pitch_joint" gear="1" ctrlrange="-20 20"/>
+  <motor name="right_ankle_pitch_actuator" joint="right_ankle_pitch_joint" gear="1" ctrlrange="-20 20"/>
+</actuator>
 </mujoco>

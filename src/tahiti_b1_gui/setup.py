@@ -25,7 +25,7 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
-            'tahiti_gui = tahiti_b1_gui.app:main',
+            'tahiti-gui = tahiti_b1_gui.app:main',
         ],
     },
 )

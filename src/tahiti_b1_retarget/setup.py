@@ -1,4 +1,4 @@
-from setuptools import setup
+from setuptools import setup, find_packages
 from glob import glob
 import os
 
@@ -7,7 +7,7 @@ package_name = 'tahiti_b1_retarget'
 setup(
     name=package_name,
     version='0.1.0',
-    packages=[package_name],
+    packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
@@ -31,10 +31,12 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
-            'fit_shape = tahiti_b1_retarget.fit_shape:main',
-            'fit_motion = tahiti_b1_retarget.fit_motion:main',
-            'postprocess = tahiti_b1_retarget.postprocess:main',
-            'viz_mujoco = tahiti_b1_retarget.viz_mujoco:main',
+            'tahiti-fit-shape = tahiti_b1_retarget.fit_shape:main',
+            'tahiti-fit-motion = tahiti_b1_retarget.fit_motion:main',
+            'tahiti-postprocess = tahiti_b1_retarget.postprocess:main',
+            'tahiti-evaluate = tahiti_b1_retarget.evaluate:main',
+            'tahiti-viz = tahiti_b1_retarget.viz_mujoco:main',
+            'tahiti-build-mjcf = tahiti_b1_retarget.urdf_to_mjcf:main',
         ],
     },
 )

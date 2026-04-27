@@ -152,16 +152,22 @@ def play(mjcf_path: Path, motion_path: Path, clip_name: str | None = None,
 
 
 def main() -> None:
+    from .paths import WsPaths
+    ws = WsPaths.try_discover()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mjcf', required=True, type=Path)
-    ap.add_argument('--motion', required=True, type=Path)
+    ap.add_argument('--mjcf', type=Path, default=ws.mjcf if ws else None)
+    ap.add_argument('--motion', type=Path,
+                    default=(ws.out_dir / 'amass_tahiti.pkl') if ws else None)
     ap.add_argument('--clip', default=None)
     ap.add_argument('--speed', type=float, default=1.0)
     ap.add_argument('--no-loop', action='store_true')
     ap.add_argument('--track-body', default='pelvis')
-    ap.add_argument('--z-offset', type=float, default=0.0,
+    ap.add_argument('--z-offset', type=float, default=0.06,
                     help='add this (m) to root z each frame; use negative to lower.')
     args = ap.parse_args()
+    for k in ('mjcf', 'motion'):
+        if getattr(args, k) is None:
+            ap.error(f'--{k} is required (workspace not auto-detected)')
 
     play(args.mjcf, args.motion, args.clip,
          loop=not args.no_loop, speed=args.speed,

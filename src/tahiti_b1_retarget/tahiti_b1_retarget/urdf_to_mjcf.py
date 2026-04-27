@@ -86,11 +86,16 @@ def build_mjcf(urdf_path: Path, mesh_dir: Path, out_path: Path) -> Path:
 
 
 def main() -> None:
+    from .paths import WsPaths
+    ws = WsPaths.try_discover()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--urdf', required=True, type=Path)
-    ap.add_argument('--meshes', required=True, type=Path)
-    ap.add_argument('--out', required=True, type=Path)
+    ap.add_argument('--urdf', type=Path, default=ws.urdf if ws else None)
+    ap.add_argument('--meshes', type=Path, default=ws.meshes if ws else None)
+    ap.add_argument('--out', type=Path, default=ws.mjcf if ws else None)
     args = ap.parse_args()
+    for k in ('urdf', 'meshes', 'out'):
+        if getattr(args, k) is None:
+            ap.error(f'--{k} is required (workspace not auto-detected)')
 
     out = build_mjcf(args.urdf, args.meshes, args.out)
     print(f'Wrote MJCF: {out}')

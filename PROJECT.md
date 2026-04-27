@@ -1,14 +1,27 @@
 # Tahiti B1 — AMASS Motion Retargeting
 
-A ROS 2 workspace containing three packages:
+A ROS 2 workspace containing:
 
 - `tahiti_b1_description` — URDF, meshes, and launch files for the
   Tahiti B1 31-DoF humanoid.
 - `tahiti_b1_retarget` — a gradient-IK pipeline that retargets AMASS
-  human motion-capture clips to the Tahiti B1 skeleton.
+  human motion-capture clips to the Tahiti B1 skeleton (now with a
+  batched GPU solver and an `evaluate` stage).
 - `human_motion_viz` — standalone human-body visualizer for AMASS / SMPL
   clips. Independent of the retargeting pipeline; used to sanity-check
   what a source dataset clip looks like on a human body.
+- `tahiti_b1_motion` — ROS 2 / RViz2 `motion_player` node that streams a
+  retargeted clip as `/joint_states` + `world→pelvis` TF, with a launch
+  file that brings up `robot_state_publisher` + RViz.
+- `tahiti_b1_gui` — PyQt5 GUI that wraps the full pipeline (shape fit,
+  single-clip and dataset-level retarget, MuJoCo playback, evaluation
+  dashboard with per-clip pruning). Runs the CLIs as subprocesses so a
+  CUDA crash can't take the GUI with it.
+- `tahiti_mj_view` — minimal MuJoCo passive viewer on the compiled MJCF
+  (no motion, no physics) for mesh / joint-frame inspection. Assets are
+  symlinks into `tahiti_b1_retarget/assets/` and
+  `tahiti_b1_description/meshes/`. `COLCON_IGNORE` keeps it out of the
+  ROS build.
 
 The retargeter is modelled after the PHC / OmniH2O / ASAP recipe:
 differentiable forward kinematics in PyTorch, SMPL shape fit for limb
@@ -125,7 +138,15 @@ SMPL, SMPL-H and SMPL-X. For vanilla SMPL the last 6 dims of
                                          │
                                ┌─────────▼─────────┐
                                │ amass_tahiti.pkl  │
-                               └───────────────────┘
+                               └────────┬──────────┘
+                                        │
+                           ┌────────────▼─────────────┐
+                           │  evaluate.py             │
+                           │  re-runs SMPL+FK to      │
+                           │  score RMSE per-clip /   │
+                           │  per-keypoint / per-DOF  │
+                           │  → eval.yaml             │
+                           └──────────────────────────┘
 ```
 
 ### 4.1 Shape fit (`fit_shape.py`, ~30 s CPU)
@@ -133,34 +154,54 @@ SMPL, SMPL-H and SMPL-X. For vanilla SMPL the last 6 dims of
 Robot in URDF zero pose → keypoint positions via `TahitiFK`.
 SMPL in canonical zero pose + Y-up→Z-up rotation baked in via
 `global_orient = (π/2, 0, 0)` → keypoint positions.
-Adam over 10 SMPL `betas` + 1 scalar scale, minimising keypoint MSE
-plus a weak beta regularizer (`0.002 · ‖β‖²`) that keeps shapes
-inside the realistic SMPL manifold.
+Adam over 10 SMPL `betas` and **three per-chain log-scales**
+(`log_scale_leg`, `log_scale_arm`, `log_scale_torso`) that rescale
+SMPL joint positions along the leg / arm / torso sub-trees, plus a
+bone-length regulariser that drives arm scale from pose-invariant
+link lengths instead of T-pose keypoint residual. Weak beta prior
+(`0.002·‖β‖²`) keeps shapes inside the realistic SMPL manifold.
 
-Typical converged state: `scale ≈ 0.89`, `β ∈ ±1.6`.
+Writes a dict pickle with:
+`{betas, scale, leg_scale, arm_scale, torso_scale, upper_scale,
+gender, model_type, num_betas, target_keypoints}`. `upper_scale` is
+kept for back-compat readers. Typical converged state:
+`scale ≈ 0.89`, per-chain scales within ±10 %, `β ∈ ±1.6`.
 
-### 4.2 Motion fit (`fit_motion.py`, ~40 s/clip CPU)
+### 4.2 Motion fit (`fit_motion.py`, ~40 s/clip CPU, ~1.4 s/clip GPU batched)
 
-Per clip:
+Per clip (or per N-clip batch with `--batch-clips N`):
 
 1. SMPL FK with fitted betas → `(T, 22, 3)` body joint positions in
-   AMASS world frame.
-2. Resample to 30 Hz.
-3. Build keypoint targets via `joint_matches` + `extend_config`.
-4. Initialise `(root_pos, root_quat, q)`:
+   AMASS world frame. Per-chain scales from the shape fit are applied.
+2. Optional `smpl_pose_modifier` axis-angle offsets realign SMPL's
+   rest pose (e.g. arm-down → arm-out) with Tahiti's URDF zero pose
+   before target joints are computed.
+3. Resample to 30 Hz.
+4. Build keypoint targets via `joint_matches` (with optional anatomical
+   local offsets) + `extend_config`.
+5. Initialise `(root_pos, root_quat, q)`:
    - `root_pos` = SMPL pelvis.
    - `root_quat` = `smpl_root_q * body_frame_offset_quat`.
    - `q` = joint-limit midpoint.
-5. Adam for 800 iterations minimising
+6. Adam for 800 iterations minimising
    ```
-   w_kp  · Σ ‖kp_robot − kp_smpl‖²      (per-keypoint weights)
- + w_vel · Σ ‖q[t] − q[t-1]‖²
- + w_acc · Σ ‖q[t] − 2q[t-1] + q[t-2]‖²
- + w_lim · Σ soft_hinge(q vs [lo, hi])
- + w_root · Σ (1 − |root_q · root_q_init|)
+   w_kp      · Σ ‖kp_robot − kp_smpl‖²   (per-keypoint weights)
+ + w_vel     · Σ ‖q[t] − q[t-1]‖²
+ + w_acc     · Σ ‖q[t] − 2q[t-1] + q[t-2]‖²
+ + w_lim     · Σ soft_hinge(q vs [lo, hi])
+ + w_root    · Σ (1 − |root_q · root_q_init|)
+ + w_neutral · Σ ‖q‖²                    (bias toward URDF zero)
    ```
-6. Clamp `q` to joint limits, recompute final keypoints for tracking
+7. Clamp `q` to joint limits, recompute final keypoints for tracking
    rewards, serialise.
+
+**Batched path (`--batch-clips N > 1`):** N clips are padded to the
+longest length in the group and the IK loop runs once over a
+`(N, T_max, *)` tensor with a frame-validity mask that zeros padding
+out of every loss term. Amortises Python / CUDA launch overhead — on
+the RTX 5080 Laptop, `--batch-clips 8` cuts wall time per clip ~6.5×
+vs `--batch-clips 1` with no quality regression (per-clip RMSE matches
+the single-clip path to ~0.07 mm, float-noise level).
 
 Config knobs in `configs/tahiti_keypoints.yaml` under `optimizer.motion_fit`.
 
@@ -174,10 +215,41 @@ Config knobs in `configs/tahiti_keypoints.yaml` under `optimizer.motion_fit`.
   `|root_accel| > 80 m/s²`, or joint-limit saturation on >20 % of
   frames. Writes a YAML report alongside the pickle.
 
-### 4.4 Visualisation (`viz_mujoco.py`)
+### 4.4 Evaluate (`evaluate.py`)
 
-Loads the MJCF, plays back `dof_pos` / `root_trans` / `root_rot` at
-the clip fps in MuJoCo's passive viewer.
+Scores a motion pickle against a freshly-recomputed SMPL target
+trajectory built from the shape-fit `betas` + per-chain scales, and
+emits a YAML report. Works on both single-clip pkls and dataset-level
+pkls (dict-of-clips produced by the dataset-retarget worker).
+
+For each clip, reports:
+
+- overall keypoint RMSE and per-frame percentiles,
+- per-keypoint RMSE (one row per entry in `joint_matches`+`extend_config`),
+- per-DOF stats (`std(q)`, `std(ddq)`, joint-limit saturation fraction
+  with slack `--sat-eps`),
+- root translation acceleration max / std,
+- a sortable "worst clips" list and aggregate mean / median / p95.
+
+`motion_pkl` (the scored pkl) is written into the report so the GUI
+can infer which pkl to prune when the user drops high-RMSE clips.
+
+### 4.5 Visualisation
+
+- `viz_mujoco.py` — loads a lit scene wrapper around the MJCF (skybox,
+  ground, lights), plays back `dof_pos` / `root_trans` / `root_rot` at
+  the clip fps in MuJoCo's passive viewer. Flags: `--clip`, `--speed`,
+  `--no-loop`, `--track-body` (default `pelvis`), `--z-offset`
+  (default `0.06 m` to keep feet above the floor plane).
+- `tahiti_b1_motion/motion_player.py` — ROS 2 node that publishes the
+  same clip as `/joint_states` + `world→pelvis` TF, driven from
+  `ros2 launch tahiti_b1_motion view_motion.launch.py
+  motion_path:=<pkl>` (which also starts `robot_state_publisher` and
+  RViz2 with the bundled config).
+- `scripts/inspect_motion_jitter.py` — per-DOF jitter diagnostic that
+  prints `std(q)`, `std(dq)`, `std(ddq)`, `max|dq|`, `max|ddq|` and
+  joint-limit saturation sorted by `std(ddq)`; surfaces which joints
+  are responsible for visible wobble.
 
 ---
 
@@ -195,18 +267,38 @@ src/tahiti_b1_retarget/
 │   ├── tahiti_b1.xml              # compiled MJCF (built on demand)
 │   └── meshes/                    # local copy next to the MJCF
 ├── scripts/
-│   └── run_pipeline.sh            # shape → motion → postprocess driver
+│   ├── run_pipeline.sh            # shape → motion → postprocess driver
+│   └── inspect_motion_jitter.py   # per-DOF jitter diagnostic
 └── tahiti_b1_retarget/
     ├── __init__.py
     ├── urdf_kin.py                # URDF parser → flat kinematic chain
     ├── rotations.py               # wxyz quaternion / rpy utilities
     ├── fk_batch.py                # batched differentiable FK (PyTorch)
     ├── smpl_utils.py              # AMASS loader, SMPL build, joint names
-    ├── fit_shape.py               # shape fit (Adam on betas + scale)
-    ├── fit_motion.py              # per-clip gradient IK
+    ├── fit_shape.py               # shape fit (Adam on betas + per-chain scales)
+    ├── fit_motion.py              # single- + multi-clip batched gradient IK
+    ├── evaluate.py                # SMPL-ground-truth tracking report
     ├── postprocess.py             # ground / foot / feasibility
     ├── urdf_to_mjcf.py            # URDF → standalone MJCF compiler
     └── viz_mujoco.py              # MuJoCo playback of a clip
+
+src/tahiti_b1_gui/                 # PyQt5 dashboard (QProcess-based workers)
+└── tahiti_b1_gui/
+    ├── app.py                     # QMainWindow, wires the three tabs
+    ├── paths.py                   # workspace layout resolver (WsPaths)
+    ├── workers.py                 # ShapeFit / Retarget / DatasetRetarget / Eval
+    └── tabs/
+        ├── motion_tab.py          # AMASS browser + shape/retarget actions
+        ├── viz_tab.py             # dataset tree → spawns viz_mujoco
+        └── eval_tab.py            # single-clip + dataset metrics + prune
+
+src/tahiti_b1_motion/              # ROS 2 RViz playback
+├── launch/view_motion.launch.py
+├── rviz/view_motion.rviz
+└── tahiti_b1_motion/motion_player.py
+
+src/tahiti_mj_view/                # standalone MuJoCo viewer (COLCON_IGNORE)
+└── view.py
 ```
 
 | File | Responsibility | Key symbols |
@@ -215,11 +307,17 @@ src/tahiti_b1_retarget/
 | `rotations.py` | Quaternion multiply, rotate-vec, axis-angle → quat, rpy → quat, normalize. All autograd-friendly. | `quat_mul`, `quat_rotate_vec`, `rpy_to_quat` |
 | `fk_batch.py` | `nn.Module` that takes `(B, 3)`/`(B, 4)`/`(B, 31)` → `(B, L, 3)`/`(B, L, 4)` per-link pose. Uses list-append + `torch.stack` so autograd sees no inplace writes. Exposes `keypoint_positions(link_pos, link_quat, names, offsets)`. | `TahitiFK` |
 | `smpl_utils.py` | AMASS loader tolerant of stageii/older formats. `build_smpl_model` auto-resolves `model_path` whether the user passes the pickle folder or its parent. `smpl_joints_from_params` pads SMPL `body_pose` from AMASS's 63 dims to 69 when the loaded model is vanilla SMPL. | `load_amass_npz`, `build_smpl_model`, `smpl_joints_from_params`, `SMPL_JOINT_NAMES` |
-| `fit_shape.py` | One-off fit: SMPL T-pose → Tahiti T-pose. Beta reg `0.002·‖β‖²`. Writes `{betas, scale, gender, model_type, num_betas, target_keypoints}`. | `fit_shape`, CLI `main` |
-| `fit_motion.py` | Per-clip IK. Handles resampling, global rotation (rpy or axis-angle), body-frame offset init, Adam loop, quat renormalisation, limit clamp, pickle serialisation. | `fit_motion`, `_solve_clip_ik`, `_global_rot_quat` |
+| `fit_shape.py` | SMPL T-pose → Tahiti T-pose with per-chain scales (`leg_scale`, `arm_scale`, `torso_scale`). Bone-length regulariser drives arm scale where keypoint residual can't. Beta reg `0.002·‖β‖²`. Writes a dict pickle (legacy readers still see `scale` as the chain mean). | `fit_shape`, CLI `main` |
+| `fit_motion.py` | Single- and multi-clip batched IK. Resampling, global rotation, `smpl_pose_modifier` rest-pose alignment, body-frame offset init, masked Adam over padded `(N, T_max, *)` tensors, quat renormalisation, limit clamp, pickle serialisation. | `fit_motion`, `_solve_clip_ik`, `_solve_batch_ik`, `_global_rot_quat` |
+| `evaluate.py` | Recomputes SMPL target trajectory with shape-fit scales and scores a motion pkl: per-clip / per-keypoint / per-DOF stats, worst-clip table, YAML report tagged with the source `motion_pkl`. | `evaluate`, CLI `main` |
 | `postprocess.py` | Stateless numpy operations on the motion pickle. | `ground_adjust`, `reduce_foot_skate`, `feasibility_check`, `postprocess` |
 | `urdf_to_mjcf.py` | Un-comments `<mujoco>`/world/float-joint blocks, strips `package://` prefixes, compiles through `mujoco.MjModel.from_xml_path`, writes the compiled MJCF via `mj_saveLastXML`, copies meshes into a sibling `meshes/` folder, rewrites `meshdir="meshes"`. | `build_mjcf`, CLI `main` |
-| `viz_mujoco.py` | Streams one retargeted clip to `mujoco.viewer.launch_passive`. Assumes URDF-derived MJCF preserves joint order. | `play`, CLI `main` |
+| `viz_mujoco.py` | Wraps the robot MJCF with a lit scene (skybox, ground, lights, tracking camera on `--track-body`), streams one retargeted clip to `mujoco.viewer.launch_passive`. `--z-offset` (default 0.06 m) keeps feet above the plane. | `play`, `_build_scene_model`, CLI `main` |
+| `inspect_motion_jitter.py` | Parses the URDF's moving joints, prints per-DOF `std(q)` / `std(dq)` / `std(ddq)` / `max|·|` / limit-saturation, plus root translational-acceleration and quaternion-sign-flip stats. | CLI entry point |
+| `tahiti_b1_gui/workers.py` | `_PipelineWorker` base runs each CLI stage as its own `QProcess` (tqdm `N/M` is parsed into `progress`). `ShapeFitWorker` / `RetargetWorker` / `DatasetRetargetWorker` / `EvalWorker` chain the stages for the three tabs. `DatasetRetargetWorker` resumes from existing dataset pkl, merges new clips in-process, maintains a `<name>.dropped.yaml` skip manifest. | `_PipelineWorker`, `DatasetRetargetWorker` |
+| `tahiti_b1_gui/paths.py` | Climbs from CWD to find the ROS 2 workspace, exposes URDF / config / SMPL / AMASS / MJCF / output paths and per-dataset naming helpers (`dataset_pkl`, `dataset_new_pkl`, `dataset_eval_yaml`, …). | `WsPaths` |
+| `tahiti_b1_motion/motion_player.py` | ROS 2 node: loads a motion pkl, publishes `/joint_states` in URDF-document order + `world → pelvis` TF at the clip's native fps × `rate_scale`. Enforces quaternion hemisphere continuity. | `MotionPlayer` |
+| `tahiti_mj_view/view.py` | Pure MuJoCo passive viewer (no physics, no motion). | `view`, CLI `main` |
 
 ---
 
@@ -239,20 +337,42 @@ global_rot_rpy: [0.0, 0.0, 0.0]
 # SMPL:    +X left, +Y up,  +Z fwd
 body_frame_offset_quat: [0.5, -0.5, -0.5, -0.5]
 
-# 16 primary keypoint pairs: [smpl_joint, tahiti_link, weight]
+# Primary keypoint pairs. Each entry is
+#   [smpl_joint, tahiti_link, weight]                      or
+#   [smpl_joint, tahiti_link, weight, [ox, oy, oz]]
+# The optional 4th element is a local offset in the link's frame, used
+# when a URDF link origin doesn't coincide with the SMPL joint's
+# anatomical centre (torso_link, hip pitch links, knees …). Shoulders
+# are upweighted to 2.0 to cap error propagation into elbow/wrist/hand.
 joint_matches:
   - [Pelvis,     pelvis,                    1.0]
-  - [L_Hip,      left_hip_pitch_link,       1.0]
+  - [L_Hip,      left_hip_pitch_link,       1.0, [0.0, -0.035,  0.025]]
+  - [R_Hip,      right_hip_pitch_link,      1.0, [0.0,  0.035,  0.025]]
+  - [L_Knee,     left_knee_link,            1.0, [0.0, -0.055,  0.0]]
+  - [R_Knee,     right_knee_link,           1.0, [0.0,  0.055,  0.0]]
+  - [Spine1,     waist_yaw_link,            0.5, [0.0, 0.0, 0.07]]
+  - [Spine3,     torso_link,                0.5, [0.0925, 0.0, 0.25]]
+  - [L_Shoulder, left_shoulder_pitch_link,  2.0]
+  - [R_Shoulder, right_shoulder_pitch_link, 2.0]
   - ...
-  - [R_Wrist,    right_wrist_yaw_link,      1.0]
 
 # Virtual keypoints extended off an existing link.
 extend_config:
-  - {name: head,       parent_link: neck_pitch_link,          local_offset: [0,0,0.12], smpl_match: Head,    weight: 0.5}
+  - {name: head,       parent_link: neck_pitch_link,          local_offset: [0,0,0.12],     smpl_match: Head,   weight: 1.0}
   - {name: left_toe,   parent_link: left_ankle_pitch_link,    local_offset: [0.12,0,-0.04], smpl_match: L_Foot, weight: 0.5}
   - {name: right_toe,  parent_link: right_ankle_pitch_link,   local_offset: [0.12,0,-0.04], smpl_match: R_Foot, weight: 0.5}
-  - {name: left_hand,  parent_link: left_wrist_yaw_link,      local_offset: [0.08,0,0],  smpl_match: L_Hand, weight: 0.3}
-  - {name: right_hand, parent_link: right_wrist_yaw_link,     local_offset: [0.08,0,0],  smpl_match: R_Hand, weight: 0.3}
+  - {name: left_hand,  parent_link: left_wrist_yaw_link,      local_offset: [0.08,0,0],     smpl_match: L_Hand, weight: 0.3}
+  - {name: right_hand, parent_link: right_wrist_yaw_link,     local_offset: [0.08,0,0],     smpl_match: R_Hand, weight: 0.3}
+
+# Axis-angle offsets applied to SMPL's rest pose before FK so that
+# SMPL's A/T-pose aligns with Tahiti's URDF zero pose.
+smpl_pose_modifier:
+  L_Shoulder: [0.0, 0.0,  1.5707963]   # arm-down -> arm-out alignment
+  R_Shoulder: [0.0, 0.0, -1.5707963]
+  L_Elbow:    [0.0, 0.0,  0.0]
+  R_Elbow:    [0.0, 0.0,  0.0]
+  L_Hip:      [0.0, 0.0,  0.0]
+  R_Hip:      [0.0, 0.0,  0.0]
 
 optimizer:
   shape_fit:  { iters: 2000, lr: 0.05 }
@@ -263,7 +383,8 @@ optimizer:
     w_smooth_vel:  0.05
     w_smooth_accel: 0.01
     w_joint_limit: 10.0
-    w_root_orient: 5.0     # strong pull toward smpl_root_q * body_offset
+    w_root_orient: 5.0    # pull toward smpl_root_q * body_offset
+    w_neutral:     0.02   # bias DOFs toward zero (avoid bent-knee crouch)
   resample_fps: 30
 ```
 
@@ -305,63 +426,116 @@ Current state (smoke-tested 2026-04-18):
 - `src/data/tahiti_b1/amass_all.pkl` — empty placeholder; overwritten
   by step 2.
 
-### 7.1 Commands
+### 7.1 One-time setup (any machine)
 
-Conda environment `omnih2o` already has all deps (torch, smplx,
-mujoco, chumpy, numpy, yaml, tqdm).
+The workspace ships with `environment.yml` (GPU-only conda env named
+`omnih2o_gpu`) and `scripts/bootstrap.sh`. The bootstrap script:
+
+1. creates / updates the `omnih2o_gpu` conda env from `environment.yml`,
+2. `pip install -e`s `tahiti_b1_retarget`, `tahiti_b1_gui`,
+   `human_motion_viz` so they're importable from anywhere (no
+   `PYTHONPATH` exports),
+3. compiles the MJCF if missing,
+4. runs `colcon build` for the ROS 2 packages.
 
 ```bash
-conda activate omnih2o
-cd /home/aditya/b1_ros2_ws
-export PYTHONPATH=$PWD/src/tahiti_b1_retarget:$PYTHONPATH
-export URDF=$PWD/src/tahiti_b1_description/urdf/tahiti_b1.urdf
-export CFG=$PWD/src/tahiti_b1_retarget/configs/tahiti_keypoints.yaml
-export SMPL=$PWD/src/data/smpl
-export AMASS=$PWD/src/data/AMASS/AMASS_Complete
-export MJCF=$PWD/src/tahiti_b1_retarget/assets/tahiti_b1.xml
-export OUT=$PWD/src/data/tahiti_b1
-mkdir -p "$OUT"
+git clone <repo> b1_ros2_ws && cd b1_ros2_ws
+# place SMPL pickles in src/data/smpl/ and AMASS clips in src/data/AMASS/
+bash scripts/bootstrap.sh
+```
 
-# one-time MJCF build (already done for this checkout)
-python -m tahiti_b1_retarget.urdf_to_mjcf --urdf "$URDF" \
-  --meshes "$PWD/src/tahiti_b1_description/meshes" --out "$MJCF"
+After it finishes, every shell session just needs:
 
-# 1. shape fit  → writes $OUT/shape_tahiti.pkl (dict schema)
-python -m tahiti_b1_retarget.fit_shape --urdf "$URDF" --config "$CFG" \
-  --smpl-model-dir "$SMPL" --gender neutral --out "$OUT"/shape_tahiti.pkl
+```bash
+conda activate omnih2o_gpu
+source install/setup.bash       # only required for ROS 2 / RViz playback
+```
 
-# 2. motion fit (single clip or glob under $AMASS)
-# --batch-clips N solves N clips jointly (pads to T_max). On the RTX 5080
-# Laptop, --batch-clips 8 cuts wall time per clip ~6.5x vs --batch-clips 1.
-python -m tahiti_b1_retarget.fit_motion --urdf "$URDF" --config "$CFG" \
-  --shape-fit "$OUT"/shape_tahiti.pkl --smpl-model-dir "$SMPL" \
-  --out "$OUT"/amass_raw.pkl --device cuda --batch-clips 8 \
-  "$AMASS"/SFU/0008/0008_Walking001_stageii.npz
+### 7.2 Commands
+
+All CLIs auto-detect the workspace root by walking up from the current
+directory (or `$TAHITI_WS` if set), so paths like `--urdf`, `--config`,
+`--smpl-model-dir`, `--mjcf`, `--out`, `--shape-fit` default to the
+workspace-relative locations and only need to be passed when overriding.
+
+```bash
+# 1. shape fit  → writes src/data/tahiti_b1/shape_tahiti.pkl
+tahiti-fit-shape --gender neutral
+
+# 2. motion fit  (--batch-clips defaults to 8 for GPU)
+tahiti-fit-motion src/data/AMASS/AMASS_Complete/SFU/0008/0008_Walking001_stageii.npz
 
 # 3. postprocess
-python -m tahiti_b1_retarget.postprocess --in "$OUT"/amass_raw.pkl \
-  --out "$OUT"/amass_tahiti.pkl --config "$CFG" --urdf "$URDF"
+tahiti-postprocess
 
-# 4. visualize (needs a display)
-python -m tahiti_b1_retarget.viz_mujoco --mjcf "$MJCF" \
-  --motion "$OUT"/amass_tahiti.pkl
+# 4. evaluate (tracking-quality report)
+tahiti-evaluate
+
+# 5. visualize (MuJoCo passive viewer; needs a display)
+tahiti-viz
+#   extra flags: --clip NAME  --speed 1.5  --no-loop
+#                --track-body pelvis  --z-offset 0.06
+
+# 6. (optional) per-DOF jitter diagnostic
+python src/tahiti_b1_retarget/scripts/inspect_motion_jitter.py \
+  src/data/tahiti_b1/amass_tahiti.pkl \
+  src/tahiti_b1_description/urdf/tahiti_b1.urdf --top 10
+
+# (optional) rebuild MJCF
+tahiti-build-mjcf
 ```
 
-Or the single convenience driver:
+To run on a different machine: clone the repo, drop `src/data/` in
+place, run `bash scripts/bootstrap.sh`, and the same commands work.
+
+### 7.3 ROS 2 / RViz playback (`tahiti_b1_motion`)
+
 ```bash
-scripts/run_pipeline.sh "$SMPL" "$AMASS/SFU/0008/0008_Walking001_stageii.npz"
+source install/setup.bash
+ros2 launch tahiti_b1_motion view_motion.launch.py \
+  motion_path:=src/data/tahiti_b1/amass_tahiti.pkl \
+  clip:=''                \
+  rate_scale:=1.0         \
+  loop:=true
 ```
 
-## error validation
+Starts `robot_state_publisher`, the `motion_player` node (publishes
+`/joint_states` + `world→pelvis` TF), and RViz2 with the bundled
+`view_motion.rviz` config.
 
-python -m tahiti_b1_retarget.evaluate \
-    --motion "$OUT/amass_raw.pkl" \
-    --shape-fit "$OUT/shape_tahiti.pkl" \
-    --urdf "$URDF" \
-    --config "$CFG" \
-    --smpl-model-dir "$SMPL" \
-    --device cuda \
-    --report "$OUT/eval.yaml"
+### 7.4 PyQt5 GUI (`tahiti_b1_gui`)
+
+```bash
+conda activate omnih2o_gpu
+tahiti-gui --device cuda
+```
+
+Three tabs, backed by QProcess workers in `tahiti_b1_gui.workers`:
+
+- **Motion Selection** — AMASS browser rooted at `src/data/AMASS/`.
+  Pick a single `.npz` to retarget one clip, or a folder to batch-retarget
+  every `.npz` under it into one dataset pkl at
+  `$OUT/<folder>/<folder>.pkl`. Resume mode skips clips already present
+  in the dataset pkl *and* clips listed in the sibling
+  `<name>.dropped.yaml` skip manifest (written whenever the feasibility
+  filter drops a clip or `fit_motion` can't load one).
+- **Visualization** — tree view over `$OUT`. Dataset folders expand
+  lazily to their clip keys; selecting a clip spawns
+  `tahiti_b1_retarget.viz_mujoco` in its own process so a renderer
+  crash never takes down the GUI.
+- **Evaluation** — loads a `*.eval.yaml`. Single-clip yamls show the
+  per-keypoint breakdown. Dataset yamls add a sortable per-clip table
+  with mean / median / p95 RMSE, multi-select **Remove from dataset**,
+  and a threshold slider that previews how many clips would be dropped
+  and commits by rewriting the pkl + re-running `evaluate`.
+
+### 7.5 Inspect the robot alone (`tahiti_mj_view`)
+
+```bash
+conda activate omnih2o_gpu
+python src/tahiti_mj_view/view.py              # default MJCF
+python src/tahiti_mj_view/view.py --mjcf path/to/other.xml
+```
 
 ---
 
@@ -403,27 +577,20 @@ zero import dependency on the retargeter.
 ### 8.3 Usage
 
 ```bash
-conda activate omnih2o
-export PYTHONPATH=$PWD/src/human_motion_viz:$PYTHONPATH
-export SMPL=$PWD/src/data/smpl
-export AMASS=$PWD/src/data/AMASS/AMASS_Complete
-export OUT=$PWD/src/data/tahiti_b1
+conda activate omnih2o_gpu
+
+CLIP=src/data/AMASS/AMASS_Complete/SFU/0008/0008_Walking001_stageii.npz
 
 # Interactive Open3D mesh viewer
-python -m human_motion_viz.cli \
-  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
-  --backend mesh
+human-motion-viz --amass "$CLIP" --backend mesh
 
 # Matplotlib skeleton, save mp4 (headless OK)
-python -m human_motion_viz.cli \
-  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
-  --backend skeleton --save "$OUT"/human_viz/walk_skeleton.mp4
+human-motion-viz --amass "$CLIP" --backend skeleton \
+  --save src/data/tahiti_b1/human_viz/walk_skeleton.mp4
 
 # Render with the shape-fit betas instead of the clip's own betas
-# (apples-to-apples body shape vs. the retargeted robot)
-python -m human_motion_viz.cli \
-  --amass "$AMASS"/SFU/0008/0008_Walking001_stageii.npz \
-  --backend mesh --betas-from "$OUT"/shape_tahiti.pkl
+human-motion-viz --amass "$CLIP" --backend mesh \
+  --betas-from src/data/tahiti_b1/shape_tahiti.pkl
 ```
 
 CLI flags:
@@ -489,6 +656,20 @@ lean (consistent with human walking).
 4. **Strong root-orient anchor** (`w_root_orient = 5.0`) — without the
    anchor, IK exploits root rotation to satisfy keypoints, giving a
    26°-tilted torso. With it, tilt drops to 9.5° mean.
+5. **Per-chain shape scales + bone-length regulariser** (`leg_scale`,
+   `arm_scale`, `torso_scale`). A single scalar scale averaged the
+   errors; the keypoint loss alone then collapses `arm_scale` to ~0.55
+   because AMASS arm-down keypoints contradict Tahiti's arm-out zero
+   pose. Driving arm scale from pose-invariant bone lengths instead
+   keeps all three chains near 1.0 and cuts upper-body RMSE.
+6. **Anatomical local offsets in `joint_matches`** — URDF link origins
+   rarely coincide with SMPL's anatomical joint centres (`torso_link`
+   sits 30 cm below Spine3; hip pitch links are lateral of the SMPL
+   hip). Supplying `[ox, oy, oz]` offsets per keypoint removes the
+   saturation the waist joints used to hit trying to close that gap.
+7. **Batched multi-clip Adam with frame-mask** — padding N clips to
+   `T_max` and masking padding out of every loss term gives a ~6.5×
+   GPU speedup with no quality cost (matches single-clip to ~0.07 mm).
 
 ---
 
@@ -499,7 +680,8 @@ lean (consistent with human walking).
   the same clip drops to ~1.4 s wall (level-batched FK + multi-clip
   Adam batching), so a full pass is ~5–6 hours rather than days.
   Quality is unchanged: per-clip RMSE matches the single-clip path to
-  ~0.07 mm (float-noise level).
+  ~0.07 mm (float-noise level). The GUI's resume + `dropped.yaml` skip
+  manifest make the full pass safely interruptible.
 - **Single-pose shape fit**: T-pose vs. A-pose residual is ~14 cm.
   Multi-pose fitting (averaging over several AMASS frames, as PHC
   does) would tighten this.

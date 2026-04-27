@@ -171,15 +171,22 @@ def postprocess(
 
 
 def main() -> None:
+    from .paths import WsPaths
+    ws = WsPaths.try_discover()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--in', dest='inp', required=True, type=Path)
-    ap.add_argument('--out', required=True, type=Path)
-    ap.add_argument('--config', required=True, type=Path)
-    ap.add_argument('--urdf', required=True, type=Path)
+    ap.add_argument('--in', dest='inp', type=Path,
+                    default=(ws.out_dir / 'amass_raw.pkl') if ws else None)
+    ap.add_argument('--out', type=Path,
+                    default=(ws.out_dir / 'amass_tahiti.pkl') if ws else None)
+    ap.add_argument('--config', type=Path, default=ws.config if ws else None)
+    ap.add_argument('--urdf', type=Path, default=ws.urdf if ws else None)
     ap.add_argument('--max-kp-err', type=float, default=0.08)
     ap.add_argument('--max-root-accel', type=float, default=80.0)
     ap.add_argument('--max-limit-sat-frac', type=float, default=0.20)
     args = ap.parse_args()
+    for k in ('inp', 'out', 'config', 'urdf'):
+        if getattr(args, k) is None:
+            ap.error(f'--{k} is required (workspace not auto-detected)')
 
     flt = FilterConfig(
         max_kp_err_m=args.max_kp_err,

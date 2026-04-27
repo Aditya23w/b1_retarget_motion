@@ -28,7 +28,7 @@ setup(
     license='MIT',
     entry_points={
         'console_scripts': [
-            'human_viz_play = human_motion_viz.cli:main',
+            'human-motion-viz = human_motion_viz.cli:main',
         ],
     },
 )

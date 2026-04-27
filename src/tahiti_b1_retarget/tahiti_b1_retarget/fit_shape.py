@@ -387,16 +387,23 @@ def fit_shape(
 
 
 def main() -> None:
+    from .paths import WsPaths
+    ws = WsPaths.try_discover()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--urdf', required=True, type=Path)
-    ap.add_argument('--config', required=True, type=Path)
-    ap.add_argument('--smpl-model-dir', required=True, type=Path,
-                    help='Folder with SMPLH_NEUTRAL.pkl / SMPLH_MALE.pkl / SMPLH_FEMALE.pkl')
+    ap.add_argument('--urdf', type=Path, default=ws.urdf if ws else None)
+    ap.add_argument('--config', type=Path, default=ws.config if ws else None)
+    ap.add_argument('--smpl-model-dir', type=Path,
+                    default=ws.smpl_dir if ws else None,
+                    help='Folder with SMPL_<GENDER>.pkl (or SMPLH/SMPLX)')
     ap.add_argument('--gender', default='neutral',
                     choices=['male', 'female', 'neutral'])
-    ap.add_argument('--out', required=True, type=Path)
-    ap.add_argument('--device', default='cpu')
+    ap.add_argument('--out', type=Path,
+                    default=ws.shape_pkl if ws else None)
+    ap.add_argument('--device', default='cuda')
     args = ap.parse_args()
+    for k in ('urdf', 'config', 'smpl_model_dir', 'out'):
+        if getattr(args, k) is None:
+            ap.error(f'--{k.replace("_", "-")} is required (workspace not auto-detected)')
 
     fit_shape(args.urdf, args.config, args.smpl_model_dir, args.out,
               gender=args.gender, device_str=args.device)
